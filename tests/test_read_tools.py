@@ -361,3 +361,158 @@ def test_db_connection_bootstraps_and_closes(tmp_path):
 
     with pytest.raises(sqlite3.ProgrammingError):
         conn.execute("SELECT 1")
+
+
+# --- fts_search ------------------------------------------------------------
+
+
+def _section_row(
+    conn: sqlite3.Connection,
+    document_id: int,
+    position: int,
+    heading: str,
+    body: str,
+    *,
+    deleted: bool = False,
+) -> None:
+    """Insert one section; the FTS triggers index it inside the same write.
+
+    `deleted` sets the soft-delete pair after the insert, exactly as a cascade
+    would — the FTS row survives, which is what makes the filter test honest.
+    """
+    now = db.utcnow()
+    conn.execute(
+        "INSERT INTO document_content_section (document_id, position, heading, body,"
+        " created_at, created_by, updated_at, updated_by, deleted_at, deleted_by)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            document_id,
+            position,
+            heading,
+            body,
+            now,
+            db.AUTHORED_BY,
+            now,
+            db.AUTHORED_BY,
+            now if deleted else None,
+            db.AUTHORED_BY if deleted else None,
+        ),
+    )
+    conn.commit()
+
+
+def test_fts_search_matches_a_token(store, path):
+    result = read_tools.fts_search("kestrel")
+
+    assert result["count"] == 1
+    match = result["matches"][0]
+    assert match["heading"] == "Overview"
+    assert match["document_title"] == "Alpha Notes"
+    assert match["wiki"] == "test-wiki"
+    assert match["body"] == "kestrel roosts on the cliff"
+    assert isinstance(match["score"], float)
+
+
+def test_fts_search_phrase_requires_the_words_in_order(store, path):
+    assert read_tools.fts_search('"kestrel roosts"')["count"] == 1
+
+    miss = read_tools.fts_search('"kestrel basalt"')
+    assert miss["count"] == 0
+    assert "no live section matches" in miss["note"]
+
+
+def test_fts_search_wiki_filter_ignores_case(store, path):
+    other = _wiki(store, "other-wiki")
+    document_id = _document(store, other, "document", "Other Notes")
+    _section_row(store, document_id, 1, "Elsewhere", "kestrel flies elsewhere")
+
+    assert read_tools.fts_search("kestrel")["count"] == 2
+    assert read_tools.fts_search("kestrel", wiki="other-wiki")["count"] == 1
+    assert read_tools.fts_search("kestrel", wiki="TEST-WIKI")["count"] == 1
+
+
+def test_fts_search_names_an_unknown_wiki(store, path):
+    with pytest.raises(ToolError, match="wiki: no live wiki named 'nosuch'"):
+        read_tools.fts_search("kestrel", wiki="nosuch")
+
+
+def test_fts_search_turns_syntax_errors_into_query_errors(store, path):
+    with pytest.raises(ToolError, match="^query:"):
+        read_tools.fts_search("kestrel (")
+
+
+def test_fts_search_rejects_an_empty_query(store, path):
+    with pytest.raises(ToolError, match="query: must be a non-empty string"):
+        read_tools.fts_search("   ")
+
+
+def test_fts_search_hides_a_deleted_section(store, path):
+    document_id = _document(store, 1, "document", "Deleted Notes")
+    _section_row(store, document_id, 1, "Gone", "kestrel secret", deleted=True)
+
+    assert read_tools.fts_search("kestrel")["count"] == 1
+
+
+def test_fts_search_says_the_store_is_empty(store, path):
+    store.execute("DELETE FROM document_content_section")
+    store.commit()
+
+    result = read_tools.fts_search("kestrel")
+
+    assert result["count"] == 0
+    assert "no live sections yet" in result["note"]
+
+
+# --- table_search ----------------------------------------------------------
+
+
+def test_table_search_crawls_the_whole_wiki(store, path):
+    result = read_tools.table_search(1)
+
+    assert result["count"] == 3
+    assert [row["document_title"] for row in result["rows"]] == [
+        "Alpha Notes",
+        "Alpha Notes",
+        "Alpha Progress",
+    ]
+    assert [row["position"] for row in result["rows"]] == [1, 2, 1]
+    assert result["rows"][0]["type"] == "document"
+
+
+def test_table_search_contains_is_case_insensitive(store, path):
+    result = read_tools.table_search(1, contains="BASALT")
+
+    assert result["count"] == 1
+    assert result["rows"][0]["heading"] == "Detail"
+
+
+def test_table_search_contains_treats_wildcards_literally(store, path):
+    document_id = _document(store, 1, "document", "Stats Notes")
+    _section_row(store, document_id, 1, "Load", "100% basalt load")
+
+    assert read_tools.table_search(1, contains="%")["count"] == 1
+    assert read_tools.table_search(1, contains="_")["count"] == 0
+
+
+def test_table_search_hides_a_deleted_section(store, path):
+    document_id = _document(store, 1, "document", "Deleted Notes")
+    _section_row(store, document_id, 1, "Gone", "basalt gone", deleted=True)
+
+    assert read_tools.table_search(1)["count"] == 3
+
+
+def test_table_search_names_an_unknown_wiki_id(store, path):
+    with pytest.raises(ToolError, match="wiki_id: no live wiki with id 9999"):
+        read_tools.table_search(9999)
+
+
+def test_table_search_rejects_a_non_integer_id(store, path):
+    with pytest.raises(ToolError, match="wiki_id: must be an integer"):
+        read_tools.table_search("test-wiki")
+
+
+def test_table_search_notes_an_empty_filter_result(store, path):
+    result = read_tools.table_search(1, contains="wombat")
+
+    assert result["count"] == 0
+    assert "contains 'wombat'" in result["note"]

@@ -511,12 +511,168 @@ def _cosine(a: list[float], b: list[float]) -> float:
 
 
 @mcp.tool()
-def fts_search(query: str, wiki: str | None = None) -> list[dict]:
-    """Exact-token match over section heading+body via FTS5."""
-    raise NotImplementedError("stub — pending the read/search group")
+def fts_search(query: str, wiki: str | None = None) -> dict[str, Any]:
+    """Exact-token match over section heading+body via FTS5.
+
+    Returns `{"matches": [...], "count": N}`; each match carries `section_id`,
+    `document_id`, `document_title`, `wiki`, `position`, `heading`, `body` and
+    `score` — the negated bm25 rank, so a higher score is a better match.
+    Sections come back whole, the same unit `semantic_search` returns.
+
+    `query` is FTS5 query syntax: bare words, `"quoted phrases"`, `AND`/`OR`/
+    `NOT`. Punctuation that FTS5 cannot parse comes back as
+    `query: <parser message>` rather than as a bare tool failure, so quote the
+    text when it contains brackets, quotes or hyphens.
+
+    `wiki` narrows to one live wiki by name, case-insensitive; without it every
+    live section is searched. An empty result carries a `note` saying whether
+    nothing matched or nothing has been written yet.
+    """
+    if not isinstance(query, str) or not query.strip():
+        raise ToolError("query: must be a non-empty string")
+
+    try:
+        with db.connection() as conn:
+            wiki_id = _wiki_id(conn, wiki) if wiki is not None else None
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT s.id AS section_id, s.document_id, s.position,
+                           s.heading, s.body, d.title AS document_title,
+                           w.name AS wiki_name, bm25(section_fts) AS rank
+                    FROM section_fts
+                    JOIN document_content_section s ON s.id = section_fts.rowid
+                    JOIN document d ON d.id = s.document_id
+                    LEFT JOIN wiki w ON w.id = d.wiki_id
+                    WHERE section_fts MATCH :query
+                      AND s.deleted_at IS NULL
+                      AND d.deleted_at IS NULL
+                      AND (d.wiki_id IS NULL OR w.deleted_at IS NULL)
+                      AND (:wiki_id IS NULL OR d.wiki_id = :wiki_id)
+                    ORDER BY rank
+                    """,
+                    {"query": query.strip(), "wiki_id": wiki_id},
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                # The query runs through FTS5's own grammar, so user text can be
+                # a syntax error. That is a bad argument, not a broken server:
+                # name the field and let the caller fix its wording.
+                raise ToolError(
+                    f"query: {exc} — FTS5 reads bare words and quoted phrases; "
+                    "quote text that contains punctuation"
+                ) from exc
+
+            if not rows:
+                if wiki is not None:
+                    note = f"no live section in wiki {wiki!r} matches {query!r}"
+                elif (
+                    conn.execute(
+                        "SELECT 1 FROM document_content_section"
+                        " WHERE deleted_at IS NULL LIMIT 1"
+                    ).fetchone()
+                    is None
+                ):
+                    note = "the store has no live sections yet — nothing to match"
+                else:
+                    note = f"no live section matches {query!r}"
+                return _listing("matches", [], note)
+    except ValueError as exc:  # deliberate rejection: the caller can fix it
+        raise ToolError(str(exc)) from exc
+
+    return _listing(
+        "matches",
+        [
+            {
+                "section_id": row["section_id"],
+                "document_id": row["document_id"],
+                "document_title": row["document_title"],
+                "wiki": row["wiki_name"],
+                "position": row["position"],
+                "heading": row["heading"],
+                "body": row["body"],
+                "score": float(round(-row["rank"], 6)),
+            }
+            for row in rows
+        ],
+    )
 
 
 @mcp.tool()
-def table_search(wiki_id: int, contains: str | None = None) -> list[dict]:
-    """Crawl wiki → documents → sections as plain rows; optional substring filter."""
-    raise NotImplementedError("stub — pending the read/search group")
+def table_search(wiki_id: int, contains: str | None = None) -> dict[str, Any]:
+    r"""Crawl wiki → documents → sections as plain rows; optional substring filter.
+
+    This is the direct read: it takes an id, because the caller already knows
+    its target — `list_wikis()` hands out the ids. It makes no attempt to
+    interpret language, unlike `fts_search` and `semantic_search`.
+
+    Returns `{"rows": [...], "count": N}`; each row carries `document_id`,
+    `document_title`, `type`, `position`, `heading` and `body`, ordered by
+    document title then position. Live rows only: a soft-deleted wiki, document
+    or section never appears.
+
+    `contains` is a literal, case-insensitive substring over heading+body —
+    `%`, `_` and `\` match themselves, not as wildcards. An empty result carries
+    a `note` saying whether the wiki is empty or the filter matched nothing.
+    """
+    if not isinstance(wiki_id, int) or isinstance(wiki_id, bool):
+        raise ToolError("wiki_id: must be an integer; list_wikis() has the ids")
+    if contains is not None and not isinstance(contains, str):
+        raise ToolError("contains: must be a string")
+
+    with db.connection() as conn:
+        wiki_row = conn.execute(
+            "SELECT id, name FROM wiki WHERE id = :id AND deleted_at IS NULL",
+            {"id": wiki_id},
+        ).fetchone()
+        if wiki_row is None:
+            raise ToolError(
+                f"wiki_id: no live wiki with id {wiki_id}; list_wikis() has the ids"
+            )
+
+        pattern = None
+        if contains is not None:
+            escaped = (
+                contains.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            pattern = f"%{escaped}%"
+
+        rows = conn.execute(
+            """
+            SELECT d.id AS document_id, d.title AS document_title,
+                   dt.name AS type_name, s.position, s.heading, s.body
+            FROM document d
+            JOIN document_type dt ON dt.id = d.type_id
+            JOIN document_content_section s ON s.document_id = d.id
+            WHERE d.wiki_id = :wiki_id
+              AND d.deleted_at IS NULL
+              AND s.deleted_at IS NULL
+              AND (
+                    :pattern IS NULL
+                    OR s.heading LIKE :pattern ESCAPE '\\'
+                    OR s.body LIKE :pattern ESCAPE '\\'
+                  )
+            ORDER BY d.title COLLATE NOCASE, s.position
+            """,
+            {"wiki_id": wiki_id, "pattern": pattern},
+        ).fetchall()
+
+    note = (
+        f"no live section in wiki {wiki_row['name']!r} contains {contains!r}"
+        if contains is not None
+        else f"wiki {wiki_row['name']!r} has no live sections yet"
+    )
+    return _listing(
+        "rows",
+        [
+            {
+                "document_id": row["document_id"],
+                "document_title": row["document_title"],
+                "type": row["type_name"],
+                "position": row["position"],
+                "heading": row["heading"],
+                "body": row["body"],
+            }
+            for row in rows
+        ],
+        note,
+    )

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from openmind import embedding
@@ -27,7 +28,7 @@ class StubTextEmbedding:
 
     def embed(self, texts):
         self.embedded = list(texts)
-        return [tuple([0.1, 0.2, 0.3]) for _ in texts]  # tuples, to prove conversion
+        return [np.array([0.5, 0.25, 0.125], dtype=np.float32) for _ in texts]  # as fastembed really does
 
 
 @pytest.fixture()
@@ -62,7 +63,8 @@ def test_embed_returns_plain_lists_per_text(stub_fastembed, tmp_path):
 
     assert len(vectors) == 2
     assert all(isinstance(vector, list) for vector in vectors)
-    assert vectors[0] == [0.1, 0.2, 0.3]
+    assert vectors[0] == [0.5, 0.25, 0.125]
+    assert all(type(value) is float for value in vectors[0])
 
 
 def test_cache_directory_is_created_where_config_says(stub_fastembed, tmp_path):

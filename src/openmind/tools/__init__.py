@@ -18,6 +18,5 @@ mcp = MCPServer("open-mind", version=__version__)
 # above — explicit, order-independent, no decorator magic across packages.
 from openmind.tools import read as _read  # noqa: E402, F401
 from openmind.tools import write as _write  # noqa: E402, F401
-from openmind.tools import export as _export  # noqa: E402, F401
 
 __all__ = ["mcp"]

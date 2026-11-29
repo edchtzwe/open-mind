@@ -75,8 +75,8 @@ container name or IP exactly as listed above, not a DNS alias you invent.
 
 ## Tools
 
-Eleven tools. The read surface, the write path, both searches and export are
-implemented.
+Nine tools. The read surface, the write path and `semantic_search` are
+implemented; `fts_search` and `table_search` remain stubs.
 
 | Tool | Purpose |
 | :--- | :--- |
@@ -87,10 +87,8 @@ implemented.
 | `write_document` | Document + progress + log, atomically |
 | `log_recall` | Log entries oldest first, each linked to its progress document |
 | `semantic_search` | Vector match over section embeddings (default) — health-gated, see below |
-| `fts_search` | Exact-token match over heading + body |
-| `table_search` | Wiki → documents → sections as plain rows |
-| `export_document` | One document as a vault page: frontmatter, H1, sections, links |
-| `export_wiki` | Every live document in a wiki, as vault pages |
+| `fts_search` | *stub* — exact-token match over heading + body |
+| `table_search` | *stub* — wiki → documents → sections as plain rows |
 
 Machine-readable schemas are whatever `tools/list` advertises — the SDK derives
 them from the handler type hints, so they are final only when signatures are. No

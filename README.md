@@ -89,7 +89,7 @@ implemented.
 | `semantic_search` | Vector match over section embeddings (default) — health-gated, see below |
 | `fts_search` | Exact-token match over heading + body |
 | `table_search` | Wiki → documents → sections as plain rows |
-| `export_document` | One document as a vault page: frontmatter, H1, sections, links |
+| `export_document` | One document as a vault page: frontmatter, H1, sections |
 | `export_wiki` | Every live document in a wiki, as vault pages |
 
 Machine-readable schemas are whatever `tools/list` advertises — the SDK derives

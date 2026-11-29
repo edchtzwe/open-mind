@@ -102,14 +102,6 @@ def _section(
     )
 
 
-def _edge(store: sqlite3.Connection, source: int, target: int) -> None:
-    store.execute(
-        "INSERT INTO document_cross_references"
-        " (source_document_id, target_document_id, created_at, created_by) VALUES (?, ?, ?, ?)",
-        (source, target, db.utcnow(), db.AUTHORED_BY),
-    )
-
-
 @pytest.fixture()
 def world(store):
     """A lead section, a hidden section, a link to a hidden document, and a
@@ -123,7 +115,6 @@ def world(store):
 
     hidden = _document(store, wiki, "document", "Hidden Page", deleted=True)
     _section(store, hidden, 1, "must never surface")
-    _edge(store, lead, hidden)
 
     numbered = _document(store, wiki, "progress", "01_sourdough")
     _section(store, numbered, 1, "starter fed", heading="What changed")
@@ -173,20 +164,19 @@ def test_export_omits_a_deleted_section(world, path):
     assert "hidden block" not in content
 
 
-def test_export_lists_live_connections_sorted(world, path):
-    store = db.connect(path)
-    target_a = _document(store, world["wiki"], "document", "Zeta Page")
-    target_b = _document(store, world["wiki"], "document", "Eta Page")
-    _edge(store, world["lead"], target_a)
-    _edge(store, world["lead"], target_b)
-    store.commit()
-    store.close()
-
+def test_export_carries_no_connections_section(world, path):
+    """Cross-references are store data. A page is what was written."""
     content = export_tools.export_document(world["lead"])["content"]
 
-    assert "## Connections" in content
-    assert content.index("- [[Eta Page]]") < content.index("- [[Zeta Page]]")
-    assert "[[Hidden Page]]" not in content
+    assert "## Connections" not in content
+    assert "[[" not in content
+
+
+def test_export_refuses_the_log_document(store, path):
+    log = _doc(store, "Alpha Log")
+
+    with pytest.raises(ToolError, match="audit trail"):
+        export_tools.export_document(log)
 
 
 def test_export_renders_a_progress_record_in_the_vault_form(world, path):
@@ -245,8 +235,9 @@ def test_export_wiki_returns_every_live_document_in_title_order(world, path):
     assert payload["count"] == len(payload["files"])
     titles = [page["title"] for page in payload["files"]]
     assert titles == sorted(titles, key=str.lower)
-    assert {"Alpha Log", "Alpha Notes", "Alpha Progress", "Lead Page"} <= set(titles)
+    assert {"Alpha Notes", "Alpha Progress", "Lead Page", "01_sourdough"} <= set(titles)
     assert "Hidden Page" not in titles
+    assert "Alpha Log" not in titles  # the audit trail is not a page
     assert all(page["content"] for page in payload["files"])
 
 

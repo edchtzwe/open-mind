@@ -1,8 +1,9 @@
 """Export: the store rendered as vault pages, and never written to disk.
 
 A document is a page. The page format is the one both vaults this project grew
-out of enforce: YAML frontmatter, an H1 matching the filename, prose, `##`
-sections, and `## Connections` holding `[[wikilinks]]`.
+out of enforce: YAML frontmatter, an H1 matching the filename, lead prose and
+`##` sections in position order. Cross-references stay in the store: they are
+store data, and a page carries what was written, not a second copy of the graph.
 
 Export returns text and stops there. Placing a page in a vault is the caller's
 act — a tool that wrote files would be a second copy of the store, free to
@@ -26,9 +27,18 @@ from openmind import db
 from openmind.tools import mcp
 from openmind.tools.read import _live_document, _sections
 
-# The store's three document types, in the vault's vocabulary. `log` is the
-# root audit document: an index page, because that is what it does.
-VAULT_TYPE = {"document": "note", "progress": "progress", "log": "index"}
+# Document types the store seeds, and the vault type each one becomes. There
+# is deliberately no entry for `log`: it is the audit trail at the root, and
+# nothing in a vault's page schema is that thing. A missing key is a refusal,
+# never a closest guess.
+TYPE_DOCUMENT = "document"
+TYPE_PROGRESS = "progress"
+TYPE_LOG = "log"
+VAULT_NOTE = "note"
+VAULT_PROGRESS = "progress"
+VAULT_TYPE = {TYPE_DOCUMENT: VAULT_NOTE, TYPE_PROGRESS: VAULT_PROGRESS}
+
+PROGRESS_FOLDER = "progress/"
 
 # Characters the vault contracts forbid in filenames, plus the ones a path
 # separator would break. Replaced with '-', not deleted, so words stay apart.
@@ -49,7 +59,7 @@ def _safe_name(text: str, fallback: str = "Untitled") -> str:
 def _heading(title: str, vault_type: str) -> str:
     """The H1. A progress record is `NN — slug`, the vault's progress form;
     every other page's H1 is its title."""
-    if vault_type == "progress":
+    if vault_type == VAULT_PROGRESS:
         match = _SLUG_TITLE.match(title)
         if match:
             return f"{match.group(1)} — {match.group(2)}"
@@ -74,7 +84,7 @@ def _frontmatter(row, vault_type: str) -> list[str]:
     """
     created = row["created_at"][:10]
     lines = ["---", f"type: {vault_type}"]
-    if vault_type == "progress":
+    if vault_type == VAULT_PROGRESS:
         lines += [
             f"date: {created}",
             f"agent: {row['created_by']}",
@@ -93,26 +103,7 @@ def _frontmatter(row, vault_type: str) -> list[str]:
     return lines
 
 
-def _references(conn, document_id: int) -> list[str]:
-    """Live link targets, sorted. A link into a deleted document or a deleted
-    wiki is dropped: an export must not resurrect what the store hides."""
-    rows = conn.execute(
-        """
-        SELECT d.title
-        FROM document_cross_references r
-        JOIN document d ON d.id = r.target_document_id
-        LEFT JOIN wiki w ON w.id = d.wiki_id
-        WHERE r.source_document_id = :id
-          AND d.deleted_at IS NULL
-          AND (d.wiki_id IS NULL OR w.deleted_at IS NULL)
-        ORDER BY d.title COLLATE NOCASE
-        """,
-        {"id": document_id},
-    ).fetchall()
-    return [row["title"] for row in rows]
-
-
-def _body(row, sections: list[dict[str, Any]], refs: list[str], vault_type: str) -> str:
+def _body(row, sections: list[dict[str, Any]], vault_type: str) -> str:
     lines = [f"# {_heading(row['title'], vault_type)}", ""]
     for section in sections:
         if section["heading"]:
@@ -121,10 +112,6 @@ def _body(row, sections: list[dict[str, Any]], refs: list[str], vault_type: str)
             # The lead section: prose directly under the H1, as every vault
             # page opens. Headingless sections later still land as prose.
             lines += [section["body"].strip(), ""]
-    if refs:
-        lines += ["## Connections", ""]
-        lines += [f"- [[{title}]]" for title in refs]
-        lines.append("")
     footer = f"<!-- openmind_id: {row['id']}"
     if row["wiki_name"]:
         footer += f"; wiki: {row['wiki_name']}"
@@ -136,14 +123,19 @@ def _render(conn, document_id: int) -> dict[str, Any]:
     """One document as one vault page. Raises ValueError on a bad id, so the
     tool layer can name the field the caller must fix."""
     row = _live_document(conn, document_id)
-    vault_type = VAULT_TYPE[row["type_name"]]
-    if vault_type == "progress":
+    vault_type = VAULT_TYPE.get(row["type_name"])
+    if vault_type is None:
+        raise ValueError(
+            f"document_id: a {row['type_name']!r} document has no vault page form"
+            " — the log is the store's audit trail, not a page"
+        )
+    if vault_type == VAULT_PROGRESS:
         # Left-joined onto the row dict would mean editing read's query; the
         # stamp is only needed here, so read it here.
         row = dict(row)
         row["created_by"] = _created_by(conn, row["id"])
     filename = f"{_safe_name(row['title'])}.md"
-    folder = "progress/" if vault_type == "progress" else ""
+    folder = PROGRESS_FOLDER if vault_type == VAULT_PROGRESS else ""
     path = (
         f"{_safe_name(row['wiki_name'], 'wiki')}/{folder}{filename}"
         if row["wiki_name"]
@@ -153,7 +145,7 @@ def _render(conn, document_id: int) -> dict[str, Any]:
         [
             *_frontmatter(row, vault_type),
             "",
-            _body(row, _sections(conn, row["id"]), _references(conn, row["id"]), vault_type),
+            _body(row, _sections(conn, row["id"]), vault_type),
         ]
     )
     return {
@@ -184,7 +176,7 @@ def _unique(path: str, used: set[str]) -> str:
 
 @mcp.tool()
 def export_document(document_id: int) -> dict[str, Any]:
-    """Render one document as a vault page: frontmatter, H1, sections, links.
+    """Render one document as a vault page: frontmatter, H1, sections.
 
     Returns `{"document_id", "title", "type", "vault_type", "filename",
     "path", "content"}`. `content` is the whole file, ready to write; `path`
@@ -193,9 +185,10 @@ def export_document(document_id: int) -> dict[str, Any]:
 
     The format is the one the obsidian wiki contracts enforce: `type`,
     `created`/`updated` (progress records use `date`, `agent`, `status`),
-    `tags`, an H1, `##` sections in position order, and a `## Connections`
-    list of `[[wikilinks]]`. Soft-deleted documents, sections and link targets
-    are absent — an export never resurrects hidden content.
+    `tags`, an H1 and `##` sections in position order. Cross-references stay
+    in the store: a page is what was written, not a copy of the graph.
+    Soft-deleted documents and sections are absent — an export never
+    resurrects hidden content.
 
     Nothing is written to disk. Place the page yourself: that is what makes
     an export a proposal rather than a second copy of the store. Identity for
@@ -217,7 +210,8 @@ def export_wiki(wiki: str, include_content: bool = True) -> dict[str, Any]:
     Returns `{"wiki", "files": [...], "count": N}`; each file carries the same
     fields `export_document` returns, in title order. Progress records are
     included — they are how a wiki carries its history into a vault, and the
-    `progress/` subfolder keeps them out of the page list.
+    `progress/` subfolder keeps them out of the page list. A log document is
+    skipped: it is the store's audit trail and has no vault page form.
 
     `include_content=False` returns ids, titles, filenames and paths only, for
     a large wiki that would otherwise arrive as one enormous response; the
@@ -247,9 +241,10 @@ def export_wiki(wiki: str, include_content: bool = True) -> dict[str, Any]:
                 FROM document
                 WHERE wiki_id = (SELECT id FROM wiki WHERE name = :name COLLATE NOCASE)
                   AND deleted_at IS NULL
+                  AND type_id <> (SELECT id FROM document_type WHERE name = :log_type)
                 ORDER BY title COLLATE NOCASE
                 """,
-                {"name": name["name"]},
+                {"name": name["name"], "log_type": TYPE_LOG},
             ).fetchall()
 
             used: set[str] = set()

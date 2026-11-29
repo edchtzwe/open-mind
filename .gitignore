@@ -24,3 +24,6 @@ openmind-server.out
 huey.sqlite3
 huey.sqlite3-wal
 huey.sqlite3-shm
+
+# agentic-journeys: live run artifacts, never committed
+agentic-journeys/runs/

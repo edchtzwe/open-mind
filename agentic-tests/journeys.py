@@ -69,6 +69,7 @@ async def write_then_find(runner) -> None:
     if not hits:
         deadline = time.monotonic() + 120
         while not hits:
+            runner.raise_if_worker_unhealthy()
             if time.monotonic() > deadline:
                 raise AssertionError("no embedded sections appeared within 120s")
             await asyncio.sleep(2)

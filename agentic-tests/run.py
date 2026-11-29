@@ -100,6 +100,8 @@ class Runner:
         self.stack = AsyncExitStack()
         self.session: ClientSession | None = None
         self.calls = 0
+        self.worker: subprocess.Popen | None = None
+        self.worker_log = run_dir / "worker.log"
         self.expected_fails: list[str] = []
         self._transcript = (run_dir / "transcript.jsonl").open("w", encoding="utf-8")
 
@@ -109,6 +111,21 @@ class Runner:
         )
         self.session = await self.stack.enter_async_context(ClientSession(read, write))
         await self.session.initialize()
+
+    def raise_if_worker_unhealthy(self) -> None:
+        """A dead consumer looks exactly like a slow model. Read its log and
+        fail with the reason in seconds instead of waiting out the poll."""
+        if self.worker is not None and self.worker.poll() is not None:
+            raise AssertionError(f"worker exited with code {self.worker.returncode}")
+        try:
+            tail = self.worker_log.read_text(encoding="utf-8", errors="replace")[-4000:]
+        except OSError:
+            return
+        for marker in ("not found in TaskRegistry", "Error reading from queue"):
+            if marker in tail:
+                raise AssertionError(
+                    f"worker cannot consume its queue ({marker}); see {self.worker_log}"
+                )
 
     async def close(self) -> None:
         await self.stack.aclose()
@@ -257,6 +274,7 @@ async def main() -> int:
     try:
         server = start("openmind.server", out, out / "server.log")
         worker = start("openmind.worker", out, out / "worker.log")
+        runner.worker = worker
         await wait_for_server(url, server)
         await runner.connect()
 

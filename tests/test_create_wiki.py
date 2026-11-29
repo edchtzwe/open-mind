@@ -1,9 +1,12 @@
-"""Wiki creation: one transaction, one wiki row, one root log entry.
+"""Wiki creation: one transaction — wiki, founding progress record, log entry.
 
 Every test drives `write.create_wiki` against the disposable store — never
 the live one — by rebinding `write.db.connect` to the fixture's resolved
 path before any call. Duplicate and invalid names are rejections; a failed
 commit must leave no wiki row behind.
+
+The progress record is part of the contract, not a nicety: a log entry without
+one made `log_recall`'s timestamp pairing a guess (see test_read_tools).
 """
 
 from __future__ import annotations
@@ -66,6 +69,35 @@ def test_create_wiki_lands_wiki_and_root_log(store, path):
     ).fetchone()
     assert entry is not None
     assert "Alpha Project" in entry["body"]
+
+
+def test_create_wiki_writes_its_founding_progress_record_and_link(store, path):
+    result = asyncio.run(write.create_wiki("Alpha Project"))
+
+    progress = store.execute(
+        "SELECT id, title, wiki_id FROM document WHERE id = ?",
+        (result["progress_document_id"],),
+    ).fetchone()
+    assert progress["title"] == "01_alpha-project"
+    assert progress["wiki_id"] == result["wiki_id"]  # the record belongs to the new wiki
+    assert result["progress_title"] == progress["title"]
+
+    bodies = [
+        row["body"]
+        for row in store.execute(
+            "SELECT body FROM document_content_section WHERE document_id = ? ORDER BY position",
+            (progress["id"],),
+        )
+    ]
+    assert bodies == ["Created the wiki 'Alpha Project'."]
+
+    # The log entry owns exactly one edge, and it points at that record.
+    edge = store.execute(
+        "SELECT target_document_id FROM document_cross_references"
+        " WHERE source_document_id = ?",
+        (result["log_document_id"],),
+    ).fetchall()
+    assert [row["target_document_id"] for row in edge] == [progress["id"]]
 
 
 def test_casing_is_preserved_exactly(store, path):

@@ -10,6 +10,7 @@ with two entries at different timestamps.
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 
 import pytest
@@ -248,7 +249,9 @@ def test_log_recall_orders_entries_and_resolves_progress(world, path):
         "Created wiki 'test-wiki'.",
         "Wrote 'Alpha Notes'.",
     ]
-    assert entries[0]["progress"] is None  # wiki creation writes no progress record
+    # Hand-seeded rows have no edge; log_recall reports that as null rather
+    # than inventing a target. Real writes always own one.
+    assert entries[0]["progress"] is None
     assert entries[1]["progress"] == {
         "document_id": world["progress"],
         "title": "Alpha Progress",
@@ -269,6 +272,48 @@ def test_log_recall_filters_by_since_and_limit(world, path):
         read_tools.log_recall(since="yesterday")
     with pytest.raises(ToolError, match=">= 1"):
         read_tools.log_recall(limit=0)
+
+
+def test_two_writes_in_one_second_keep_their_own_progress_records(path, monkeypatch):
+    """The live defect: the log entry and the edge that points at its progress
+    document are written to different tables and joined only by a second.
+
+    A wiki creation that wrote no record left one entry edgeless in that second,
+    so the pairing handed the write's record to the creation. Now every entry
+    owns exactly one edge, both sequences follow write order, and the two rows
+    stay apart even with the clock frozen."""
+    from openmind import write
+
+    monkeypatch.setattr(write.db, "utcnow", lambda: "2026-11-29T07:31:18Z")
+
+    asyncio.run(write.create_wiki("sourdough", write_id="t1"))
+    asyncio.run(
+        write.write_document(
+            {
+                "wiki": "sourdough",
+                "title": "Sourdough Starter",
+                "sections": [{"position": 1, "heading": "Feeding", "body": "flour and water"}],
+                "log_entry": "Wrote the sourdough starter note.",
+                "progress": {
+                    "slug": "sourdough-starter",
+                    "sections": [{"position": 1, "heading": "What changed", "body": "New page."}],
+                },
+            },
+            write_id="t2",
+        )
+    )
+
+    same_second = [e for e in read_tools.log_recall()["entries"]
+                   if e["created_at"] == "2026-11-29T07:31:18Z"]
+    assert [e["entry"] for e in same_second] == [
+        "Created wiki 'sourdough'.",
+        "Wrote the sourdough starter note.",
+    ]
+    assert [e["progress"]["title"] for e in same_second] == [
+        "01_sourdough",
+        "02_sourdough-starter",
+    ]
+    assert all(e["progress"] is not None for e in same_second)
 
 
 def test_log_recall_on_a_store_without_a_root_log(store, path):

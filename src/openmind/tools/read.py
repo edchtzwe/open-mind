@@ -254,9 +254,9 @@ def log_recall(since: str | None = None, limit: int = 50) -> dict[str, Any]:
     Returns `{"entries": [...], "count": N}`. `since` is an ISO-8601 date or
     timestamp (`2026-11-22` works); `limit` caps the returned entries and keeps
     the newest ones. Each entry carries its progress document as
-    `{document_id, title, wiki}` — read that document for the detail. Entries
-    without a progress record (wiki creation) carry `null`. This is the
-    session's opening read.
+    `{document_id, title, wiki}` — read that document for the detail. Every
+    write now owns exactly one progress record; only entries older than that
+    invariant carry `null`. This is the session's opening read.
     """
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
         raise ToolError("limit: must be an integer >= 1")

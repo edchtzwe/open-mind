@@ -26,8 +26,9 @@ async def create_wiki(name: str) -> dict:
 
     `name` is the wiki's permanent identity: casing is preserved as given,
     lookup everywhere else is case-insensitive, so send it back exactly as
-    returned. One transaction creates the wiki and appends the root log
-    entry. A duplicate name or a failed write leaves nothing behind.
+    returned. One transaction creates the wiki, its founding progress record
+    (`01_<slug>`) and the root log entry pointing at that record, and returns
+    all three ids. A duplicate name or a failed write leaves nothing behind.
     """
     try:
         return await commit_wiki(name)

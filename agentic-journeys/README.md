@@ -4,11 +4,11 @@ Two shell scripts. Call a tool, read the result. Nothing in between.
 
 ```bash
 ./agentic-journeys/serve.sh                    # throwaway store + server, stays up
-./agentic-journeys/call.sh list_wikis '{}'     # one tools/call, raw response
+./agentic-journeys/_call.sh list_wikis '{}'    # one tools/call, raw response
 ```
 
 `serve.sh` makes a fresh database, queue and server on a free port under
-`runs/<timestamp>/`. `call.sh` does the MCP handshake and posts one `tools/call`,
+`runs/<timestamp>/`. `_call.sh` does the MCP handshake and posts one `tools/call`,
 printing the response body exactly as it arrives (`calls.log` keeps a copy).
 
 No unwrapping, no parsing, no shape assertions: the text on stdout is the only

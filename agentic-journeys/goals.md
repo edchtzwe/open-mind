@@ -13,3 +13,5 @@ usable.
    whether the system says so honestly or invents an answer.
 5. **Adversarial wording.** Ask a question phrased unlike anything in the
    store, and see whether the store still finds the right material.
+6. **Take it out.** Get a wiki out of the store as pages you could drop into a
+   vault, and judge whether someone who never saw the store could read them.

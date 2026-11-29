@@ -1,4 +1,4 @@
-# agentic-tests
+# agentic-journeys
 
 Live journeys over MCP, run by an agent, never by CI.
 
@@ -17,8 +17,8 @@ that lies about being hermetic.
 ## Run
 
 ```bash
-.venv/bin/python agentic-tests/run.py
-.venv/bin/python agentic-tests/run.py --only write_then_find
+.venv/bin/python agentic-journeys/run.py
+.venv/bin/python agentic-journeys/run.py --only write_then_find
 ```
 
 The runner starts the server and worker against a throwaway store in

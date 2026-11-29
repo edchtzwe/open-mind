@@ -25,5 +25,5 @@ huey.sqlite3
 huey.sqlite3-wal
 huey.sqlite3-shm
 
-# agentic-tests: live run artifacts, never committed
-agentic-tests/runs/
+# agentic-journeys: live run artifacts, never committed
+agentic-journeys/runs/

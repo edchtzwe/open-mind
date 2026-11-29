@@ -13,6 +13,7 @@ from __future__ import annotations
 import sqlite3
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 from openmind import db
 from openmind.tools import read as read_tools
@@ -148,7 +149,10 @@ def world(store):
 
 
 def test_list_wikis_counts_live_documents(world, path):
-    wikis = {row["name"]: row for row in read_tools.list_wikis()}
+    listing = read_tools.list_wikis()
+    assert listing["count"] == 2
+
+    wikis = {row["name"]: row for row in listing["wikis"]}
 
     assert set(wikis) == {"test-wiki", "Second Wiki"}
     assert wikis["test-wiki"]["document_count"] == 3  # seeded notes, log, progress
@@ -156,28 +160,30 @@ def test_list_wikis_counts_live_documents(world, path):
     for row in wikis.values():
         assert {"id", "name", "created_at", "updated_at", "document_count"} <= set(row)
 
-    assert [row["name"] for row in read_tools.list_wikis()] == ["Second Wiki", "test-wiki"]
+    assert [row["name"] for row in read_tools.list_wikis()["wikis"]] == ["Second Wiki", "test-wiki"]
 
 
 # --- list_documents --------------------------------------------------------
 
 
 def test_list_documents_hides_deleted_rows_and_scopes_by_wiki(world, path):
-    everything = read_tools.list_documents()
-    titles = [row["title"] for row in everything]
+    listing = read_tools.list_documents()
+    assert listing["count"] == len(listing["documents"])
+
+    titles = [row["title"] for row in listing["documents"]]
 
     assert titles == sorted(titles, key=str.lower)
     assert {"Alpha Log", "Alpha Notes", "Alpha Progress", "Beta Notes", "log"} <= set(titles)
     assert "Beta Hidden" not in titles  # soft-deleted document
     assert "Ghost Notes" not in titles  # document inside a soft-deleted wiki
 
-    scoped = read_tools.list_documents("SECOND WIKI")  # case-insensitive name match
+    scoped = read_tools.list_documents("SECOND WIKI")["documents"]  # case-insensitive match
     assert [row["title"] for row in scoped] == ["Beta Notes"]
     assert scoped[0]["wiki"] == "Second Wiki"
     assert scoped[0]["type"] == "document"
     assert "sections" not in scoped[0]
 
-    with pytest.raises(ValueError, match="no live wiki"):
+    with pytest.raises(ToolError, match="no live wiki"):
         read_tools.list_documents("Ghost Wiki")
 
 
@@ -225,10 +231,10 @@ def test_read_document_flag_inlines_reference_sections_one_level(world, path):
 
 
 def test_read_document_refuses_deleted_ids(world, path):
-    with pytest.raises(ValueError, match="no live document"):
+    with pytest.raises(ToolError, match="no live document"):
         read_tools.read_document(world["hidden"])
 
-    with pytest.raises(ValueError, match="must be an integer"):
+    with pytest.raises(ToolError, match="must be an integer"):
         read_tools.read_document("7")  # type: ignore[arg-type]
 
 
@@ -259,14 +265,45 @@ def test_log_recall_filters_by_since_and_limit(world, path):
         "Wrote 'Alpha Notes'."
     ]
 
-    with pytest.raises(ValueError, match="ISO-8601"):
+    with pytest.raises(ToolError, match="ISO-8601"):
         read_tools.log_recall(since="yesterday")
-    with pytest.raises(ValueError, match=">= 1"):
+    with pytest.raises(ToolError, match=">= 1"):
         read_tools.log_recall(limit=0)
 
 
 def test_log_recall_on_a_store_without_a_root_log(store, path):
-    assert read_tools.log_recall() == {"entries": []}
+    assert read_tools.log_recall() == {
+        "entries": [],
+        "count": 0,
+        "note": "the store has no log yet — nothing has been written",
+    }
+
+
+def test_listings_on_an_empty_store_say_so(tmp_path, monkeypatch):
+    """The defect this fixes: an empty list serialised to NO text block, so the
+    agent saw `"content": []` and could not tell empty from broken."""
+    empty = tmp_path / "empty-test.db"
+    conn = db.connect(empty)
+    assert db.bootstrap(conn) is True
+    conn.close()
+    original = db.connect
+    monkeypatch.setattr(read_tools.db, "connect", lambda path=None: original(empty))
+
+    assert read_tools.list_wikis() == {
+        "wikis": [],
+        "count": 0,
+        "note": "no wikis yet — create one with create_wiki(name)",
+    }
+    assert read_tools.list_documents() == {
+        "documents": [],
+        "count": 0,
+        "note": "the store has no live documents yet",
+    }
+    assert read_tools.log_recall()["count"] == 0
+    assert read_tools.semantic_search("anything")["note"] == (
+        "no section in the store is embedded yet — write a document and the "
+        "worker will embed it"
+    )
 
 
 # --- db.connection ---------------------------------------------------------

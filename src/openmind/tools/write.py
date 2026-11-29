@@ -1,13 +1,17 @@
 """Write-domain tools: thin MCP adapters over `openmind.write`.
 
 Signatures and docstrings are the model's contract; the transactional
-logic lives in the domain module. Exceptions map to JSON-RPC errors here
-and nowhere else.
+logic lives in the domain module. Exceptions map to `ToolError` here and
+nowhere else: the SDK replaces the message of any other exception with
+`Error executing tool <name>`, so an anticipated failure must be a
+`ToolError` or the agent never learns what to fix.
 """
 
 from __future__ import annotations
 
 import logging
+
+from mcp.server.mcpserver.exceptions import ToolError
 
 from openmind import telemetry
 from openmind.tools import mcp
@@ -35,9 +39,9 @@ async def create_wiki(name: str) -> dict:
             error_type="WriteRejected",
             error_message=str(exc),
         )
-        raise ValueError(f"{exc.field}: {exc.reason}") from exc
+        raise ToolError(f"{exc.field}: {exc.reason}") from exc
     except WriteFailed as exc:
-        raise RuntimeError(str(exc)) from exc
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool()
@@ -88,6 +92,6 @@ async def write_document(
             error_type="WriteRejected",
             error_message=str(exc),
         )
-        raise ValueError(f"{exc.field}: {exc.reason}") from exc
+        raise ToolError(f"{exc.field}: {exc.reason}") from exc
     except WriteFailed as exc:
-        raise RuntimeError(str(exc)) from exc
+        raise ToolError(str(exc)) from exc

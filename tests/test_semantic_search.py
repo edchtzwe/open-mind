@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 from openmind import db, embedding
 from openmind.tools import read as read_tools
@@ -69,9 +70,10 @@ def vectors(store, path, monkeypatch):
 
 
 def test_returns_every_embedded_section_best_first(vectors, path):
-    hits = read_tools.semantic_search("kestrel")
+    listing = read_tools.semantic_search("kestrel")
+    hits = listing["matches"]
 
-    assert len(hits) == 2
+    assert listing["count"] == len(hits) == 2
     assert hits[0]["score"] >= hits[1]["score"]
     assert hits[0]["section_id"] == _section_id(vectors, "Alpha Notes", 1)
     for hit in hits:
@@ -82,14 +84,14 @@ def test_returns_every_embedded_section_best_first(vectors, path):
 
 def test_pending_sections_are_absent_not_fatal(vectors, path):
     """Mid-embed is normal: the un-embedded seed section is simply missing."""
-    hits = read_tools.semantic_search("anything")
+    hits = read_tools.semantic_search("anything")["matches"]
     assert _section_id(vectors, "Alpha Progress", 1) not in {h["section_id"] for h in hits}
 
 
 def test_wiki_scope_filters(vectors, path, store):
     store.execute("INSERT INTO wiki (name, created_at, created_by, updated_at, updated_by)"
                   " VALUES ('elsewhere', '2026-11-20T00:00:00Z', 't', '2026-11-20T00:00:00Z', 't')")
-    with pytest.raises(ValueError, match="no live wiki"):
+    with pytest.raises(ToolError, match="no live wiki"):
         read_tools.semantic_search("q", wiki="nowhere")
 
 
@@ -97,26 +99,51 @@ def test_model_drift_refuses_loud(vectors, path, monkeypatch):
     values = {("embedding", "openrouter_model"): "openai/text-embedding-3-small"}
     monkeypatch.setattr(embedding, "get", lambda section, key: values.get((section, key)))
 
-    with pytest.raises(embedding.EmbeddingUnhealthy, match="drift"):
+    with pytest.raises(ToolError, match="drift") as excinfo:
         read_tools.semantic_search("kestrel")
+    assert isinstance(excinfo.value.__cause__, embedding.EmbeddingUnhealthy)
 
 
 def test_dimension_mismatch_is_drift_not_zero(vectors, path, monkeypatch):
     monkeypatch.setattr(
         read_tools, "configured_embedder", lambda: StubEmbedder([1.0, 0.0, 0.0])
     )
-    with pytest.raises(embedding.EmbeddingUnhealthy, match="dimension"):
+    with pytest.raises(ToolError, match="dimension"):
         read_tools.semantic_search("kestrel")
 
 
 def test_empty_query_rejected_at_the_boundary(vectors, path):
-    with pytest.raises(ValueError, match="non-empty"):
+    with pytest.raises(ToolError, match="non-empty"):
         read_tools.semantic_search("   ")
 
 
-def test_store_without_any_embedding_returns_empty(store, path, monkeypatch):
+def test_store_without_any_embedding_says_why(store, path, monkeypatch):
     monkeypatch.setattr(read_tools, "configured_embedder", lambda: StubEmbedder([1.0]))
-    assert read_tools.semantic_search("anything") == []
+    listing = read_tools.semantic_search("anything")
+
+    assert listing["matches"] == [] and listing["count"] == 0
+    # Every seed section is live and un-embedded, so the note must name the
+    # worker rather than imply the store is empty.
+    assert listing["note"] == (
+        "3 live section(s) have no vector yet — the embed worker has not caught "
+        "up; search again once it has"
+    )
+
+
+def test_pending_vectors_are_named_in_the_empty_note(vectors, path, monkeypatch):
+    """Vectors exist but none in scope is a different story from no vectors:
+    the note must send the agent back after the worker, not to a blank page."""
+    store = vectors
+    store.execute(
+        "UPDATE document_content_section SET embedding = NULL, embedding_model = NULL,"
+        " embedding_text = NULL"
+    )
+    store.commit()
+
+    listing = read_tools.semantic_search("kestrel")
+    assert listing["count"] == 0
+    assert "3 live section(s) have no vector yet" in listing["note"]
+    assert "worker has not caught up" in listing["note"]
 
 
 def test_health_counts_drive_the_gate(vectors, path):
@@ -142,7 +169,7 @@ def test_provider_failure_is_translated_not_leaked(vectors, path, monkeypatch):
     our vocabulary, the original error stays chained and logged."""
     monkeypatch.setattr(read_tools, "configured_embedder", lambda: ExplodingEmbedder())
 
-    with pytest.raises(RuntimeError, match="embedding the query failed") as excinfo:
+    with pytest.raises(ToolError, match="embedding the query failed") as excinfo:
         read_tools.semantic_search("kestrel")
     assert isinstance(excinfo.value.__cause__, ConnectionError)
     assert "connection refused" in str(excinfo.value)
@@ -159,7 +186,7 @@ def test_corrupt_vector_blob_is_unhealthy_not_a_crash(vectors, path):
     )
     store.commit()
 
-    with pytest.raises(embedding.EmbeddingUnhealthy, match="unreadable"):
+    with pytest.raises(ToolError, match="unreadable"):
         read_tools.semantic_search("kestrel")
 
 
@@ -178,10 +205,10 @@ def test_tool_result_survives_mcp_conversion(vectors, path, monkeypatch):
     import json
 
     monkeypatch.setattr(read_tools, "configured_embedder", lambda: NumPyStubEmbedder())
-    hits = read_tools.semantic_search("kestrel")
+    hits = read_tools.semantic_search("kestrel")["matches"]
 
     tool = read_tools.mcp._tool_manager.get_tool("semantic_search")
-    converted = tool.fn_metadata.convert_result(hits)
+    converted = tool.fn_metadata.convert_result({"matches": hits, "count": len(hits)})
 
     json.dumps(converted.structured_content)
     assert all(type(hit["score"]) is float for hit in hits)

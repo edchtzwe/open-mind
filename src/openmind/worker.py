@@ -59,7 +59,16 @@ def _retry_delay() -> int:
     return max(1, int(get("worker", "retry_delay_seconds") or DEFAULT_RETRY_DELAY_SECONDS))
 
 
-@huey.task(retries=_retries(), retry_delay=_retry_delay())
+# The queue key is `"<class __module__>.<class __name__>"`, and both halves are
+# pinned below. They have to be: `python -m openmind.worker` loads this file as
+# `__main__`, so an unpinned task keyed itself `__main__.embed_sections` while
+# the server enqueued `openmind.worker.embed_sections` — every queued task died
+# in deserialisation with `not found in TaskRegistry` and nothing embedded.
+TASK_MODULE = "openmind.worker"
+TASK_NAME = "embed_sections"
+
+
+@huey.task(name=TASK_NAME, __module__=TASK_MODULE, retries=_retries(), retry_delay=_retry_delay())
 def embed_sections(section_ids: list[int]) -> None:
     """Backfill vectors for the given sections. Returns None: Huey stores no
     result row, so the queue table holds pending tasks only.

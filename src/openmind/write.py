@@ -109,8 +109,29 @@ def _duplicate_wiki(conn: sqlite3.Connection, name: str) -> bool:
     )
 
 
+_SLUG_UNSAFE = re.compile(r"[^a-z0-9]+")
+
+
+def _wiki_slug(name: str) -> str:
+    """A progress slug for a wiki's founding record: the name lowercased, with
+    runs of anything else collapsed to '-'.
+
+    The wiki name keeps its casing and spelling — that is its identity. This is
+    only the title fragment of the progress document, which follows the same
+    slug rules every other progress record does.
+    """
+    return _SLUG_UNSAFE.sub("-", name.lower()).strip("-") or "wiki"
+
+
 def _commit_wiki(name: str) -> dict[str, Any]:
-    """One attempt: one wiki row plus one root log entry. Caller owns retries."""
+    """One attempt: one wiki, its founding progress record, one root log entry
+    and the edge that ties the entry to that record. Caller owns retries.
+
+    The progress record is not decoration. `log_recall` pairs a log entry with
+    the progress document it wrote by timestamp, which is only sound when every
+    entry owns exactly one edge — a wiki creation without a record made the
+    pairing a guess, and two writes in the same second swapped their records.
+    """
     conn = db.connect()
     conn.isolation_level = None  # explicit BEGIN IMMEDIATE, explicit COMMIT
     try:
@@ -120,8 +141,24 @@ def _commit_wiki(name: str) -> dict[str, Any]:
         if _duplicate_wiki(conn, name):
             raise WriteRejected("name", f"a live wiki named {name!r} already exists")
         wiki_id = _insert_wiki_row(conn, name, now)
+        progress_id, progress_title, progress_sections = _insert_progress(
+            conn,
+            wiki_id,
+            {
+                "progress_slug": _wiki_slug(name),
+                "progress_sections": [
+                    {
+                        "position": 1,
+                        "heading": "What changed",
+                        "body": f"Created the wiki {name!r}.",
+                    }
+                ],
+            },
+            now,
+        )
         log_id = _root_log(conn, now)
         log_position, log_section_id = _append_log(conn, log_id, f"Created wiki {name!r}.", now)
+        _link(conn, log_id, progress_id, now)
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
@@ -133,11 +170,13 @@ def _commit_wiki(name: str) -> dict[str, Any]:
     # Post-commit: the wiki is durable; embedding it is the worker's job.
     from openmind import worker
 
-    worker.enqueue([log_section_id])
+    worker.enqueue([log_section_id, *progress_sections])
 
     return {
         "wiki": name,
         "wiki_id": wiki_id,
+        "progress_document_id": progress_id,
+        "progress_title": progress_title,
         "log_document_id": log_id,
         "log_position": log_position,
     }

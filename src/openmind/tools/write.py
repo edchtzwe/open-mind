@@ -1,13 +1,17 @@
 """Write-domain tools: thin MCP adapters over `openmind.write`.
 
 Signatures and docstrings are the model's contract; the transactional
-logic lives in the domain module. Exceptions map to JSON-RPC errors here
-and nowhere else.
+logic lives in the domain module. Exceptions map to `ToolError` here and
+nowhere else: the SDK replaces the message of any other exception with
+`Error executing tool <name>`, so an anticipated failure must be a
+`ToolError` or the agent never learns what to fix.
 """
 
 from __future__ import annotations
 
 import logging
+
+from mcp.server.mcpserver.exceptions import ToolError
 
 from openmind import telemetry
 from openmind.tools import mcp
@@ -22,8 +26,9 @@ async def create_wiki(name: str) -> dict:
 
     `name` is the wiki's permanent identity: casing is preserved as given,
     lookup everywhere else is case-insensitive, so send it back exactly as
-    returned. One transaction creates the wiki and appends the root log
-    entry. A duplicate name or a failed write leaves nothing behind.
+    returned. One transaction creates the wiki, its founding progress record
+    (`01_<slug>`) and the root log entry pointing at that record, and returns
+    all three ids. A duplicate name or a failed write leaves nothing behind.
     """
     try:
         return await commit_wiki(name)
@@ -35,9 +40,9 @@ async def create_wiki(name: str) -> dict:
             error_type="WriteRejected",
             error_message=str(exc),
         )
-        raise ValueError(f"{exc.field}: {exc.reason}") from exc
+        raise ToolError(f"{exc.field}: {exc.reason}") from exc
     except WriteFailed as exc:
-        raise RuntimeError(str(exc)) from exc
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool()
@@ -88,6 +93,6 @@ async def write_document(
             error_type="WriteRejected",
             error_message=str(exc),
         )
-        raise ValueError(f"{exc.field}: {exc.reason}") from exc
+        raise ToolError(f"{exc.field}: {exc.reason}") from exc
     except WriteFailed as exc:
-        raise RuntimeError(str(exc)) from exc
+        raise ToolError(str(exc)) from exc

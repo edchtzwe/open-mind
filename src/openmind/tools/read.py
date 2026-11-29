@@ -19,6 +19,8 @@ import sqlite3
 from collections import defaultdict, deque
 from typing import Any
 
+from mcp.server.mcpserver.exceptions import ToolError
+
 from openmind import db, telemetry
 from openmind.embedding import (
     EmbeddingUnhealthy,
@@ -32,6 +34,21 @@ _SINCE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 
 
 # --- plumbing --------------------------------------------------------------
+
+
+def _listing(key: str, rows: list[dict[str, Any]], note: str = "") -> dict[str, Any]:
+    """A result set that reads as an answer even when it is empty.
+
+    An empty list converts to NO text block on the wire — the agent saw
+    `"content": []` and could not tell "nothing here" from "broken". Every
+    listing is therefore an object with a count, and an empty one says why in
+    `note`. The key names the rows (`wikis`, `documents`, `matches`), so the
+    shape is the same for every list tool.
+    """
+    payload: dict[str, Any] = {key: rows, "count": len(rows)}
+    if note and not rows:
+        payload["note"] = note
+    return payload
 
 
 def _sections(conn: sqlite3.Connection, document_id: int) -> list[dict[str, Any]]:
@@ -92,8 +109,12 @@ def _wiki_id(conn: sqlite3.Connection, name: Any) -> int:
 
 
 @mcp.tool()
-def list_wikis() -> list[dict[str, Any]]:
+def list_wikis() -> dict[str, Any]:
     """List every live wiki with its document count.
+
+    Returns `{"wikis": [...], "count": N}`; each wiki carries `id`, `name`,
+    `created_at`, `updated_at` and `document_count`. An empty store comes back
+    as `count: 0` with a `note`, never as a bare empty list.
 
     Call this before writing into a wiki that may already exist: the write
     tools take a wiki name, and a name is only useful if the caller knows it.
@@ -111,43 +132,58 @@ def list_wikis() -> list[dict[str, Any]]:
             ORDER BY w.name COLLATE NOCASE
             """
         ).fetchall()
-    return [dict(row) for row in rows]
+    return _listing(
+        "wikis",
+        [dict(row) for row in rows],
+        "no wikis yet — create one with create_wiki(name)",
+    )
 
 
 @mcp.tool()
-def list_documents(wiki: str | None = None) -> list[dict[str, Any]]:
+def list_documents(wiki: str | None = None) -> dict[str, Any]:
     """List live documents so the caller can pick an edit target.
 
+    Returns `{"documents": [...], "count": N}`; each row carries `id`, `title`,
+    `type`, `wiki` and `updated_at` — no bodies. Read one with `read_document`
+    once you know which you need.
+
     With `wiki`, only that wiki's documents are returned and the name match
-    ignores case; without it, every live wiki plus root-level documents. Each
-    row carries `id`, `title`, `type` and `updated_at` — no bodies. Read one
-    with `read_document` once you know which you need.
+    ignores case; without it, every live wiki plus root-level documents.
     """
-    with db.connection() as conn:
-        rows = conn.execute(
-            """
-            SELECT d.id, d.title, dt.name AS type_name, d.updated_at,
-                   w.name AS wiki_name
-            FROM document d
-            JOIN document_type dt ON dt.id = d.type_id
-            LEFT JOIN wiki w ON w.id = d.wiki_id
-            WHERE d.deleted_at IS NULL
-              AND (d.wiki_id IS NULL OR w.deleted_at IS NULL)
-              AND (:wiki_id IS NULL OR d.wiki_id = :wiki_id)
-            ORDER BY d.title COLLATE NOCASE
-            """,
-            {"wiki_id": _wiki_id(conn, wiki) if wiki is not None else None},
-        ).fetchall()
-    return [
-        {
-            "id": row["id"],
-            "title": row["title"],
-            "type": row["type_name"],
-            "wiki": row["wiki_name"],
-            "updated_at": row["updated_at"],
-        }
-        for row in rows
-    ]
+    try:
+        with db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.id, d.title, dt.name AS type_name, d.updated_at,
+                       w.name AS wiki_name
+                FROM document d
+                JOIN document_type dt ON dt.id = d.type_id
+                LEFT JOIN wiki w ON w.id = d.wiki_id
+                WHERE d.deleted_at IS NULL
+                  AND (d.wiki_id IS NULL OR w.deleted_at IS NULL)
+                  AND (:wiki_id IS NULL OR d.wiki_id = :wiki_id)
+                ORDER BY d.title COLLATE NOCASE
+                """,
+                {"wiki_id": _wiki_id(conn, wiki) if wiki is not None else None},
+            ).fetchall()
+    except ValueError as exc:  # deliberate rejection: the caller can fix it
+        raise ToolError(str(exc)) from exc
+    return _listing(
+        "documents",
+        [
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "type": row["type_name"],
+                "wiki": row["wiki_name"],
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        ],
+        f"no live documents in wiki {wiki!r}"
+        if wiki is not None
+        else "the store has no live documents yet",
+    )
 
 
 @mcp.tool()
@@ -165,7 +201,10 @@ def read_document(document_id: int, include_cross_reference_content: bool = Fals
     needed now; otherwise call `read_document` on the id you actually want.
     """
     with db.connection() as conn:
-        row = _live_document(conn, document_id)
+        try:
+            row = _live_document(conn, document_id)
+        except ValueError as exc:  # deliberate rejection: the caller can fix it
+            raise ToolError(str(exc)) from exc
         refs = conn.execute(
             """
             SELECT d.id AS document_id, d.title
@@ -212,17 +251,18 @@ def read_document(document_id: int, include_cross_reference_content: bool = Fals
 def log_recall(since: str | None = None, limit: int = 50) -> dict[str, Any]:
     """Read the store's single log, oldest first: what every write did.
 
-    `since` is an ISO-8601 date or timestamp (`2026-11-22` works); `limit` caps
-    the returned entries and keeps the newest ones. Each entry carries its
-    progress document as `{document_id, title, wiki}` — read that document for
-    the detail. Entries without a progress record (wiki creation) carry `null`.
-    This is the session's opening read.
+    Returns `{"entries": [...], "count": N}`. `since` is an ISO-8601 date or
+    timestamp (`2026-11-22` works); `limit` caps the returned entries and keeps
+    the newest ones. Each entry carries its progress document as
+    `{document_id, title, wiki}` — read that document for the detail. Every
+    write now owns exactly one progress record; only entries older than that
+    invariant carry `null`. This is the session's opening read.
     """
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
-        raise ValueError("limit: must be an integer >= 1")
+        raise ToolError("limit: must be an integer >= 1")
     if since is not None:
         if not isinstance(since, str) or not _SINCE.match(since.strip()):
-            raise ValueError("since: must be an ISO-8601 date or timestamp, e.g. 2026-11-22")
+            raise ToolError("since: must be an ISO-8601 date or timestamp, e.g. 2026-11-22")
 
     with db.connection() as conn:
         log = conn.execute(
@@ -235,7 +275,7 @@ def log_recall(since: str | None = None, limit: int = 50) -> dict[str, Any]:
             """
         ).fetchone()
         if log is None:
-            return {"entries": []}
+            return _listing("entries", [], "the store has no log yet — nothing has been written")
 
         rows = conn.execute(
             """
@@ -293,7 +333,11 @@ def log_recall(since: str | None = None, limit: int = 50) -> dict[str, Any]:
                 "progress": progress,
             }
         )
-    return {"entries": entries}
+    return _listing(
+        "entries",
+        entries,
+        f"no log entries since {since.strip()}" if since else "the log is empty",
+    )
 
 
 # --- search: not implemented yet -------------------------------------------
@@ -302,8 +346,13 @@ def log_recall(since: str | None = None, limit: int = 50) -> dict[str, Any]:
 
 
 @mcp.tool()
-def semantic_search(query: str, wiki: str | None = None) -> list[dict[str, Any]]:
+def semantic_search(query: str, wiki: str | None = None) -> dict[str, Any]:
     """Vector match over section embeddings — the default search.
+
+    Returns `{"matches": [...], "count": N}`, best match first; each match is a
+    whole section carrying its document and wiki so the caller can follow up
+    with `read_document`. `count: 0` comes with a `note` that says whether the
+    store has no embeddings yet or the worker is still catching up.
 
     The health gate runs first: vectors from a different model than the one
     configured are not comparable, so model drift refuses loudly with the
@@ -312,79 +361,99 @@ def semantic_search(query: str, wiki: str | None = None) -> list[dict[str, Any]]
     Sections mid-embed are simply absent — the vectors that exist are valid,
     and the worker finishes the rest.
 
-    Returns whole sections, best match first, each carrying its document and
-    wiki so the caller can follow up with `read_document`. Cosine similarity
-    is computed over every live vector in Python: at document-edit volume
-    brute force beats an index, and it keeps the store free of extensions.
+    Cosine similarity is computed over every live vector in Python: at
+    document-edit volume brute force beats an index, and it keeps the store
+    free of extensions.
     """
     if not isinstance(query, str) or not query.strip():
-        raise ValueError("query: must be a non-empty string")
+        raise ToolError("query: must be a non-empty string")
 
-    with db.connection() as conn:
-        health = embedding_health(conn)
-        if health["broken"]:
-            raise EmbeddingUnhealthy(
-                f"{health['broken']} section(s) have a corrupted embedding record "
-                "(vector, model and text must be all set or all empty); semantic "
-                "search is unsafe — reconcile with your user (doctor)"
-            )
-        if health["stale"]:
-            raise EmbeddingUnhealthy(
-                f"{health['stale']} section(s) are embedded with a model other than "
-                f"{health['model']!r} (model drift); vectors from two models are not "
-                "comparable. Choose: reembed the store, clear [embedding] "
-                "openrouter_model, or don't use semantic search"
-            )
+    try:
+        with db.connection() as conn:
+            health = embedding_health(conn)
+            if health["broken"]:
+                raise EmbeddingUnhealthy(
+                    f"{health['broken']} section(s) have a corrupted embedding record "
+                    "(vector, model and text must be all set or all empty); semantic "
+                    "search is unsafe — reconcile with your user (doctor)"
+                )
+            if health["stale"]:
+                raise EmbeddingUnhealthy(
+                    f"{health['stale']} section(s) are embedded with a model other than "
+                    f"{health['model']!r} (model drift); vectors from two models are not "
+                    "comparable. Choose: reembed the store, clear [embedding] "
+                    "openrouter_model, or don't use semantic search"
+                )
 
-        wiki_id = _wiki_id(conn, wiki) if wiki is not None else None
-        rows = conn.execute(
-            """
-            SELECT s.id, s.position, s.heading, s.body, s.embedding, s.document_id,
-                   d.title AS document_title, w.name AS wiki_name
-            FROM document_content_section s
-            JOIN document d ON d.id = s.document_id
-            LEFT JOIN wiki w ON w.id = d.wiki_id
-            WHERE s.deleted_at IS NULL
-              AND s.embedding IS NOT NULL
-              AND d.deleted_at IS NULL
-              AND (d.wiki_id IS NULL OR w.deleted_at IS NULL)
-              AND (:wiki_id IS NULL OR d.wiki_id = :wiki_id)
-            """,
-            {"wiki_id": wiki_id},
-        ).fetchall()
+            wiki_id = _wiki_id(conn, wiki) if wiki is not None else None
+            rows = conn.execute(
+                """
+                SELECT s.id, s.position, s.heading, s.body, s.embedding, s.document_id,
+                       d.title AS document_title, w.name AS wiki_name
+                FROM document_content_section s
+                JOIN document d ON d.id = s.document_id
+                LEFT JOIN wiki w ON w.id = d.wiki_id
+                WHERE s.deleted_at IS NULL
+                  AND s.embedding IS NOT NULL
+                  AND d.deleted_at IS NULL
+                  AND (d.wiki_id IS NULL OR w.deleted_at IS NULL)
+                  AND (:wiki_id IS NULL OR d.wiki_id = :wiki_id)
+                """,
+                {"wiki_id": wiki_id},
+            ).fetchall()
 
-    if not rows:
-        return []
+        if not rows:
+            if wiki is not None:
+                note = f"no embedded section in wiki {wiki!r}"
+            elif health["pending"]:
+                note = (
+                    f"{health['pending']} live section(s) have no vector yet — the embed "
+                    "worker has not caught up; search again once it has"
+                )
+            else:
+                note = (
+                    "no section in the store is embedded yet — write a document and the "
+                    "worker will embed it"
+                )
+            return _listing("matches", [], note)
 
-    query_vector = _embed_query(query.strip())
-    scored: list[tuple[float, sqlite3.Row]] = []
-    for row in rows:
-        vector = _row_vector(row)
-        if len(vector) != len(query_vector):
-            # A dimension mismatch means the stored vector came from a model
-            # with a different width than the configured one under the same
-            # name — treat it as drift, not as a zero score.
-            raise EmbeddingUnhealthy(
-                f"section {row['id']} carries a {len(vector)}-dimension vector; "
-                f"{health['model']!r} produces {len(query_vector)} — model drift, "
-                "reembed or clear openrouter_model"
-            )
-        scored.append((_cosine(query_vector, vector), row))
+        query_vector = _embed_query(query.strip())
+        scored: list[tuple[float, sqlite3.Row]] = []
+        for row in rows:
+            vector = _row_vector(row)
+            if len(vector) != len(query_vector):
+                # A dimension mismatch means the stored vector came from a model
+                # with a different width than the configured one under the same
+                # name — treat it as drift, not as a zero score.
+                raise EmbeddingUnhealthy(
+                    f"section {row['id']} carries a {len(vector)}-dimension vector; "
+                    f"{health['model']!r} produces {len(query_vector)} — model drift, "
+                    "reembed or clear openrouter_model"
+                )
+            scored.append((_cosine(query_vector, vector), row))
+    except (EmbeddingUnhealthy, ValueError) as exc:
+        # Deliberate rejections — gate, drift, unknown wiki name — must reach
+        # the agent with their text. Anything else stays a crash with its
+        # traceback in the server log.
+        raise ToolError(str(exc)) from exc
 
     scored.sort(key=lambda pair: pair[0], reverse=True)
-    return [
-        {
-            "section_id": row["id"],
-            "score": float(round(score, 6)),
-            "document_id": row["document_id"],
-            "document_title": row["document_title"],
-            "wiki": row["wiki_name"],
-            "position": row["position"],
-            "heading": row["heading"],
-            "body": row["body"],
-        }
-        for score, row in scored
-    ]
+    return _listing(
+        "matches",
+        [
+            {
+                "section_id": row["id"],
+                "score": float(round(score, 6)),
+                "document_id": row["document_id"],
+                "document_title": row["document_title"],
+                "wiki": row["wiki_name"],
+                "position": row["position"],
+                "heading": row["heading"],
+                "body": row["body"],
+            }
+            for score, row in scored
+        ],
+    )
 
 
 def _embed_query(text: str) -> list[float]:
@@ -402,7 +471,7 @@ def _embed_query(text: str) -> list[float]:
             error_type=type(exc).__name__,
             error_message=str(exc),
         )
-        raise RuntimeError(
+        raise ToolError(
             f"embedding the query failed ({type(exc).__name__}: {exc}) — "
             "check [embedding] openrouter_model, your OPENROUTER_API_KEY, "
             "and network access"

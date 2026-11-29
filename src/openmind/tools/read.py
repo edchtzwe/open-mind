@@ -375,7 +375,7 @@ def semantic_search(query: str, wiki: str | None = None) -> list[dict[str, Any]]
     return [
         {
             "section_id": row["id"],
-            "score": round(score, 6),
+            "score": float(round(score, 6)),
             "document_id": row["document_id"],
             "document_title": row["document_title"],
             "wiki": row["wiki_name"],

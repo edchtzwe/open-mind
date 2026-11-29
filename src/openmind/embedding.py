@@ -64,7 +64,7 @@ class FastEmbedEmbedder:
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         vectors = self._load().embed(texts)
-        return [list(vector) for vector in vectors]
+        return [[float(value) for value in vector] for vector in vectors]
 
 
 class OpenRouterEmbedder:

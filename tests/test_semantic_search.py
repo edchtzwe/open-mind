@@ -7,6 +7,7 @@ the seam `semantic_search` calls — the real constructor never runs.
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 from openmind import db, embedding
@@ -160,3 +161,27 @@ def test_corrupt_vector_blob_is_unhealthy_not_a_crash(vectors, path):
 
     with pytest.raises(embedding.EmbeddingUnhealthy, match="unreadable"):
         read_tools.semantic_search("kestrel")
+
+
+class NumPyStubEmbedder:
+    """fastembed's real output is NumPy scalars, not Python floats."""
+
+    model_name = "stub-model"
+
+    def embed(self, texts):
+        return [np.array([1.0, 0.0], dtype=np.float32) for _ in texts]
+
+
+def test_tool_result_survives_mcp_conversion(vectors, path, monkeypatch):
+    """The wire contract: convert_result is the exact step that raised
+    PydanticSerializationError on numpy.float32 in the first live probe."""
+    import json
+
+    monkeypatch.setattr(read_tools, "configured_embedder", lambda: NumPyStubEmbedder())
+    hits = read_tools.semantic_search("kestrel")
+
+    tool = read_tools.mcp._tool_manager.get_tool("semantic_search")
+    converted = tool.fn_metadata.convert_result(hits)
+
+    json.dumps(converted.structured_content)
+    assert all(type(hit["score"]) is float for hit in hits)

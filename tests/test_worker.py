@@ -41,6 +41,33 @@ def _pending(store):
     return worker.pending_section_ids(store)
 
 
+def test_task_key_is_the_name_the_server_enqueues():
+    """The bug the live harness caught: `python -m openmind.worker` loaded this
+    file as `__main__`, so the task registered as `__main__.embed_sections`
+    while the server enqueued `openmind.worker.embed_sections` — every task
+    died as `not found in TaskRegistry` and nothing ever embedded. The key must
+    be identical whichever entry point loaded the module, so it is pinned from
+    constants rather than derived from `__name__`."""
+    task = worker.huey._registry.string_to_task("openmind.worker.embed_sections")
+
+    assert task is worker.embed_sections.task_class
+    assert task.__module__ == worker.TASK_MODULE == "openmind.worker"
+    assert list(worker.huey._registry._registry) == ["openmind.worker.embed_sections"]
+
+
+def test_enqueued_task_carries_the_pinned_name(path, store):
+    """Round-trip through the real queue: what `enqueue` writes must be what
+    `string_to_task` can read back, or the consumer logs a HueyException."""
+    worker.enqueue(_pending(store))
+
+    queued = worker.huey.storage.queue_size()
+    assert queued == 1
+    task = worker.huey.dequeue()
+    assert task is not None and type(task) is worker.embed_sections.task_class
+
+    worker.huey.flush()
+
+
 def test_section_text_joins_heading_and_body_only_when_heading_exists():
     assert worker.section_text("Heading", "body") == "Heading\nbody"
     assert worker.section_text("", "body") == "body"

@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# export_wiki.sh <wiki> [include_content true|false]
+# export_wiki.sh <wiki> — queue a whole-wiki export; prints the job id.
 set -euo pipefail
-args=("wiki=${1:?usage: export_wiki.sh <wiki> [true|false]}")
-[ $# -ge 2 ] && args+=("include_content:=$2")
-exec "$(dirname "$0")/_call.sh" export_wiki "${args[@]}"
+exec "$(dirname "$0")/_call.sh" export_wiki "wiki=${1:?usage: export_wiki.sh <wiki>}"

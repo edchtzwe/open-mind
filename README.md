@@ -90,7 +90,8 @@ implemented.
 | `fts_search` | Exact-token match over heading + body |
 | `table_search` | Wiki → documents → sections as plain rows |
 | `export_document` | One document as a vault page: frontmatter, H1, sections |
-| `export_wiki` | Every live document in a wiki, as vault pages |
+| `export_wiki` | Queue a whole-wiki export job and return immediately |
+| `export_wiki_status` | One export job: queued, running, done (+ folder) or failed (+ error) |
 
 Machine-readable schemas are whatever `tools/list` advertises — the SDK derives
 them from the handler type hints, so they are final only when signatures are. No
@@ -141,6 +142,23 @@ The doctor suggests, never auto-runs, and exits 1 on anything unhealthy.
 
 Cosine similarity runs in Python over every live vector — at document-edit
 volume brute force beats an index, and the store stays free of extensions.
+
+## Exporting a wiki: queued, not in-call
+
+`export_wiki` does not render anything — it inserts one `export_job` row,
+enqueues a Huey task carrying only that id, and returns `queued` in
+milliseconds. The worker (same consumer as the embedder) renders every live
+document into `[export] root` (default `exports/`, relative to the server's
+CWD) under `job-<id>/`, writing to a temp folder and renaming only when the
+whole export is done: a finished path exists if and only if the export
+succeeded. `export_wiki_status(job_id)` reads the row — `queued`,
+`running`, `done` (+ `path`, `files`) or `failed` (+ `error`). The row is
+the truth, not the queue: a crash mid-flight shows as `running` until a
+retry re-enters the job, never as a silent success.
+
+In live the folder is replaced by an S3 prefix and handed over by
+open-pigeon (webhook delivery); for v1 the agent reads the path and passes
+it to its human.
 
 ## No authentication yet
 

@@ -1,20 +1,23 @@
-"""Export tools: one renderer, two entry points, deterministic output.
+"""Export tools: one renderer, three surfaces, deterministic output.
 
 Every test drives `openmind.tools.export` against the disposable store, the
 same rebinding the read tests use, so no assertion can see the live store.
 
 The page format is asserted literally — frontmatter order included — because
 the format is the contract with the vault, not a detail of the implementation.
+Wiki export is queued: the tool's job is the row, the worker's job is the
+folder, and `export_wiki_status` reads the row — never the queue.
 """
 
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
-from openmind import db
+from openmind import db, worker
 from openmind.tools import export as export_tools
 
 
@@ -225,51 +228,30 @@ def test_export_rejects_a_bad_id(path):
         export_tools.export_document(9999)
 
 
-# --- export_wiki: the loop -------------------------------------------------
+# --- export_wiki: the queue, the row, the folder ---------------------------
 
 
-def test_export_wiki_returns_every_live_document_in_title_order(world, path):
+def test_export_wiki_enqueues_one_task_and_returns_queued(world, path):
     payload = export_tools.export_wiki("TEST-WIKI")  # case-insensitive
 
     assert payload["wiki"] == "test-wiki"
-    assert payload["count"] == len(payload["files"])
-    titles = [page["title"] for page in payload["files"]]
-    assert titles == sorted(titles, key=str.lower)
-    assert {"Alpha Notes", "Alpha Progress", "Lead Page", "01_sourdough"} <= set(titles)
-    assert "Hidden Page" not in titles
-    assert "Alpha Log" not in titles  # the audit trail is not a page
-    assert all(page["content"] for page in payload["files"])
+    assert payload["status"] == "queued"
+    assert isinstance(payload["job_id"], int)
+    # One task, carrying only the job id — the queue never carries pages.
+    assert worker.huey.pending_count() == 1
+    task = worker.huey.dequeue()
+    assert task is not None and type(task) is worker.export_wiki_job.task_class
+    assert task.args == (payload["job_id"],)
+    worker.huey.flush()
 
 
-def test_export_wiki_without_content_returns_names_only(world, path):
-    payload = export_tools.export_wiki("test-wiki", include_content=False)
+def test_status_before_the_worker_runs_says_queued(world, path):
+    job_id = export_tools.export_wiki("test-wiki")["job_id"]
 
-    assert payload["files"]
-    for page in payload["files"]:
-        assert "content" not in page
-        assert page["path"].endswith(".md")
+    status = export_tools.export_wiki_status(job_id)
 
-
-def test_export_wiki_dedupes_colliding_filenames(store, path):
-    wiki = _wiki(store, "Clash Wiki")
-    for title in ("A/B", "A:B"):
-        doc = _document(store, wiki, "document", title)
-        _section(store, doc, 1, "body")
-    store.commit()
-
-    files = export_tools.export_wiki("Clash Wiki")["files"]
-
-    assert [page["filename"] for page in files] == ["A-B.md", "A-B-2.md"]
-
-
-def test_export_wiki_notes_an_empty_wiki(store, path):
-    _wiki(store, "Empty Wiki")
-    store.commit()
-
-    payload = export_tools.export_wiki("Empty Wiki")
-
-    assert payload["count"] == 0
-    assert "note" in payload
+    assert status["status"] == "queued"
+    assert "path" not in status and "files" not in status and "error" not in status
 
 
 def test_export_wiki_rejects_an_unknown_name(path):
@@ -277,6 +259,135 @@ def test_export_wiki_rejects_an_unknown_name(path):
         export_tools.export_wiki("No Such Wiki")
 
 
-def test_export_wiki_rejects_a_non_boolean_include_content(world, path):
-    with pytest.raises(ToolError, match="include_content"):
-        export_tools.export_wiki("test-wiki", include_content="yes")
+def test_export_wiki_rejects_an_empty_name(path):
+    with pytest.raises(ToolError, match="wiki: must be a non-empty string"):
+        export_tools.export_wiki("   ")
+
+
+def test_export_wiki_status_rejects_unknown_and_malformed_ids(path):
+    with pytest.raises(ToolError, match="no export job with id 999999"):
+        export_tools.export_wiki_status(999999)
+    with pytest.raises(ToolError, match="job_id"):
+        export_tools.export_wiki_status("1")
+    with pytest.raises(ToolError, match="job_id"):
+        export_tools.export_wiki_status(True)
+
+
+def test_render_wiki_pages_returns_exportable_pages_in_title_order(world, store):
+    pages = export_tools.render_wiki_pages(store, "TEST-WIKI")
+
+    titles = [page["title"] for page in pages]
+    assert titles == sorted(titles, key=str.lower)
+    assert {"Alpha Notes", "Alpha Progress", "Lead Page", "01_sourdough"} <= set(titles)
+    assert "Hidden Page" not in titles
+    assert "Alpha Log" not in titles  # the audit trail is not a page
+    assert all(page["content"] for page in pages)
+
+
+def test_render_wiki_pages_dedupes_colliding_filenames(store):
+    wiki = _wiki(store, "Clash Wiki")
+    for title in ("A/B", "A:B"):
+        doc = _document(store, wiki, "document", title)
+        _section(store, doc, 1, "body")
+    store.commit()
+
+    pages = export_tools.render_wiki_pages(store, "Clash Wiki")
+
+    assert [page["filename"] for page in pages] == ["A-B.md", "A-B-2.md"]
+
+
+def _run_job(job_id: int) -> None:
+    """The worker's body, executed the way test_worker runs embeds — no
+    consumer, no model, no network."""
+    worker.export_wiki_job.call_local(job_id)
+
+
+def test_export_job_renders_the_folder_and_status_reports_it(world, path, tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "_export_root", lambda: tmp_path)
+    job_id = export_tools.export_wiki("test-wiki")["job_id"]
+
+    _run_job(job_id)
+
+    status = export_tools.export_wiki_status(job_id)
+    assert status["status"] == "done"
+    folder = Path(status["path"])
+    assert folder == tmp_path / f"job-{job_id}"
+    for relative in status["files"]:
+        assert (folder / relative).is_file()
+    # Byte-for-byte what export_document returns: one renderer, two paths.
+    on_disk = (folder / "test-wiki/Lead Page.md").read_text(encoding="utf-8")
+    assert on_disk == export_tools.export_document(world["lead"])["content"]
+    assert not (tmp_path / f".tmp-{job_id}").exists()  # renamed away, not left behind
+
+
+def test_export_job_on_an_empty_wiki_is_done_with_a_note(store, path, tmp_path, monkeypatch):
+    _wiki(store, "Empty Wiki")
+    store.commit()
+    monkeypatch.setattr(worker, "_export_root", lambda: tmp_path)
+
+    job_id = export_tools.export_wiki("Empty Wiki")["job_id"]
+    _run_job(job_id)
+
+    status = export_tools.export_wiki_status(job_id)
+    assert status["status"] == "done"
+    assert status["files"] == []
+    assert "note" in status  # "nothing to export" must not read as "the job broke"
+
+
+def test_export_job_fails_honestly_when_the_wiki_vanishes(world, store, path, tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "_export_root", lambda: tmp_path)
+    job_id = export_tools.export_wiki("test-wiki")["job_id"]
+    store.execute(
+        "UPDATE wiki SET deleted_at = ?, deleted_by = ? WHERE name = 'test-wiki'",
+        (db.utcnow(), db.AUTHORED_BY),
+    )
+    store.commit()
+
+    with pytest.raises(ValueError, match="no live wiki"):
+        _run_job(job_id)  # the attempt raises so Huey can retry; the row records it
+
+    status = export_tools.export_wiki_status(job_id)
+    assert status["status"] == "failed"
+    assert "no live wiki" in status["error"]
+    assert not (tmp_path / f"job-{job_id}").exists()
+    assert not (tmp_path / f".tmp-{job_id}").exists()  # the failed attempt cleaned up
+
+
+def test_a_reentered_job_replaces_its_folder_whole(world, path, tmp_path, monkeypatch):
+    """The crash window: the rename landed, the flip to `done` did not. The
+    retry re-enters a row still `running` and must rebuild the folder, never
+    stack files into it."""
+    monkeypatch.setattr(worker, "_export_root", lambda: tmp_path)
+    job_id = export_tools.export_wiki("test-wiki")["job_id"]
+    _run_job(job_id)
+    folder = tmp_path / f"job-{job_id}"
+    stale = folder / "stale-from-a-previous-attempt.md"
+    stale.write_text("left behind by the crash\n", encoding="utf-8")
+
+    # Back to the crash window: not done, final folder already present.
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE export_job SET status = 'running' WHERE id = :id", {"id": job_id}
+        )
+        conn.commit()
+    _run_job(job_id)
+
+    assert not stale.exists()  # replaced wholesale, never merged into
+    status = export_tools.export_wiki_status(job_id)
+    assert status["status"] == "done"
+    assert len(status["files"]) == len(list(folder.rglob("*.md")))
+
+
+def test_enqueue_refusal_is_recorded_on_the_row_not_just_logged(world, path, monkeypatch):
+    """A refused queue must leave a row the status tool can report — a job
+    stuck at `queued` forever would be a lie."""
+    def boom(job_id):
+        raise OSError("queue file is gone")
+
+    monkeypatch.setattr(worker, "export_wiki_job", boom)
+    job_id = export_tools.export_wiki("test-wiki")["job_id"]  # noqa: F841 — assigned for clarity
+
+    status = export_tools.export_wiki_status(job_id)
+
+    assert status["status"] == "failed"
+    assert "queue file is gone" in status["error"]

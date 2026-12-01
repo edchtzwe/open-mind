@@ -12,6 +12,9 @@ build/
 *.log
 openmind-server.out
 
+# wiki export folders — one per job, written by the worker
+exports/
+
 # test stores — the fixture deletes these, and WAL leaves journals beside them
 *.db
 *.db-wal

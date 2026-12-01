@@ -1,18 +1,23 @@
-"""Export: the store rendered as vault pages, and never written to disk.
+"""Export: the store rendered as vault pages, and nothing written to disk
+here.
 
-A document is a page. The page format is the one both vaults this project grew
-out of enforce: YAML frontmatter, an H1 matching the filename, lead prose and
-`##` sections in position order. Cross-references stay in the store: they are
-store data, and a page carries what was written, not a second copy of the graph.
+A document is a page. The page format is the one both vaults this project
+grew out of enforce: YAML frontmatter, an H1 matching the filename, lead
+prose and `##` sections in position order. Cross-references stay in the
+store: they are store data, and a page carries what was written, not a
+second copy of the graph.
 
-Export returns text and stops there. Placing a page in a vault is the caller's
-act — a tool that wrote files would be a second copy of the store, free to
-drift from it. It also keeps the tool honest: no path is chosen on a machine
-that may not be the caller's.
+`export_document` renders one page and stops there — text in, text out, the
+synchronous unit of this tool. `export_wiki` never renders: a wiki can be
+large, and a tool call blocks an agent for the whole payload, so it queues
+one job row and returns immediately; the worker renders to disk and
+`export_wiki_status` reads the row. Placing files in a vault is still the
+caller's act — the worker writes a folder for the caller (or a future
+transport such as open-pigeon) to take away, never into a vault directly.
 
-One renderer feeds both tools, so `export_wiki` is a loop over the same code
-that `export_document` runs once. Two implementations would eventually disagree
-about the format, and the disagreement would be silent.
+One renderer feeds both paths: `export_document` and the worker's
+`render_wiki_pages` run the same code, so two implementations can never
+disagree about the format — and the disagreement would be silent.
 """
 
 from __future__ import annotations
@@ -24,8 +29,9 @@ from typing import Any
 from mcp.server.mcpserver.exceptions import ToolError
 
 from openmind import db
+from openmind.db import JOB_DONE, JOB_FAILED, JOB_QUEUED
 from openmind.tools import mcp
-from openmind.tools.read import _live_document, _sections
+from openmind.tools.read import _live_document, _sections, _wiki_id
 
 # Document types the store seeds, and the vault type each one becomes. There
 # is deliberately no entry for `log`: it is the audit trail at the root, and
@@ -174,6 +180,49 @@ def _unique(path: str, used: set[str]) -> str:
     return candidate
 
 
+def render_wiki_pages(conn, wiki: str) -> list[dict[str, Any]]:
+    """Every exportable page of one wiki, in title order — the shared body
+    of `export_document`'s single page and the worker's queued job.
+
+    Raises ValueError on an unknown wiki or a log document that slipped into
+    the query (a log is refused by `_render`, never guessed at), so the tool
+    layer maps deliberate rejections to ToolError and the worker records
+    them as a failed job.
+
+    Progress records are included — they are how a wiki carries its history
+    into a vault, and the `progress/` subfolder keeps them out of the page
+    list. A log document is excluded here: it is the store's audit trail and
+    has no vault page form. `wiki` matches case-insensitively.
+    """
+    name = conn.execute(
+        "SELECT name FROM wiki WHERE name = :name COLLATE NOCASE"
+        " AND deleted_at IS NULL LIMIT 1",
+        {"name": wiki},
+    ).fetchone()
+    if name is None:
+        raise ValueError(f"wiki: no live wiki named {wiki!r}; list_wikis() has the names")
+    rows = conn.execute(
+        """
+        SELECT id
+        FROM document
+        WHERE wiki_id = (SELECT id FROM wiki WHERE name = :name COLLATE NOCASE)
+          AND deleted_at IS NULL
+          AND type_id <> (SELECT id FROM document_type WHERE name = :log_type)
+        ORDER BY title COLLATE NOCASE
+        """,
+        {"name": name["name"], "log_type": TYPE_LOG},
+    ).fetchall()
+
+    used: set[str] = set()
+    pages: list[dict[str, Any]] = []
+    for row in rows:
+        page = _render(conn, row["id"])
+        page["path"] = _unique(page["path"], used)
+        page["filename"] = page["path"].rsplit("/", 1)[-1]
+        pages.append(page)
+    return pages
+
+
 @mcp.tool()
 def export_document(document_id: int) -> dict[str, Any]:
     """Render one document as a vault page: frontmatter, H1, sections.
@@ -204,64 +253,106 @@ def export_document(document_id: int) -> dict[str, Any]:
 
 
 @mcp.tool()
-def export_wiki(wiki: str, include_content: bool = True) -> dict[str, Any]:
-    """Export a whole wiki: every live document as its own vault page.
+def export_wiki(wiki: str) -> dict[str, Any]:
+    """Queue an export of a whole wiki and return immediately.
 
-    Returns `{"wiki", "files": [...], "count": N}`; each file carries the same
-    fields `export_document` returns, in title order. Progress records are
-    included — they are how a wiki carries its history into a vault, and the
-    `progress/` subfolder keeps them out of the page list. A log document is
-    skipped: it is the store's audit trail and has no vault page form.
+    A wiki can be large; rendering it inside the tool call would hold the
+    agent for the whole payload. This returns `{"job_id", "wiki", "status"}`
+    with `status: "queued"` in milliseconds — the work happens in the
+    worker process, writing one folder per job under `[export] root`
+    (relative to the server's working directory).
 
-    `include_content=False` returns ids, titles, filenames and paths only, for
-    a large wiki that would otherwise arrive as one enormous response; the
-    caller then fetches pages one at a time with `export_document`.
+    Poll `export_wiki_status(job_id)` until `status` is `"done"`, then take
+    the folder at `path`: every live document as its own vault page, in
+    title order. Progress records are included (under `progress/`); a log
+    document is skipped — it is the store's audit trail and has no vault
+    page form.
 
-    `wiki` is a name, matched case-insensitively. An empty wiki comes back as
-    `count: 0` with a `note`, never as a bare empty list.
+    `wiki` is a name, matched case-insensitively. If the queue refuses the
+    job the row is still recorded, with `status: "failed"` and the reason —
+    status never lies about work that will not happen.
     """
-    if not isinstance(include_content, bool):
-        raise ToolError("include_content: must be true or false")
     if not isinstance(wiki, str) or not wiki.strip():
         raise ToolError("wiki: must be a non-empty string")
     try:
         with db.connection() as conn:
-            name = conn.execute(
-                "SELECT name FROM wiki WHERE name = :name COLLATE NOCASE"
-                " AND deleted_at IS NULL LIMIT 1",
-                {"name": wiki.strip()},
-            ).fetchone()
-            if name is None:
-                raise ValueError(
-                    f"wiki: no live wiki named {wiki!r}; list_wikis() has the names"
-                )
-            rows = conn.execute(
+            wiki_id = _wiki_id(conn, wiki)
+            now = db.utcnow()
+            cursor = conn.execute(
                 """
-                SELECT id
-                FROM document
-                WHERE wiki_id = (SELECT id FROM wiki WHERE name = :name COLLATE NOCASE)
-                  AND deleted_at IS NULL
-                  AND type_id <> (SELECT id FROM document_type WHERE name = :log_type)
-                ORDER BY title COLLATE NOCASE
+                INSERT INTO export_job
+                    (wiki_id, status, created_at, created_by, updated_at, updated_by)
+                VALUES (:wiki_id, :queued, :now, :by, :now, :by)
                 """,
-                {"name": name["name"], "log_type": TYPE_LOG},
-            ).fetchall()
-
-            used: set[str] = set()
-            files: list[dict[str, Any]] = []
-            for row in rows:
-                page = _render(conn, row["id"])
-                page["path"] = _unique(page["path"], used)
-                page["filename"] = page["path"].rsplit("/", 1)[-1]
-                if not include_content:
-                    page.pop("content")
-                files.append(page)
+                {"wiki_id": wiki_id, "queued": JOB_QUEUED, "now": now, "by": db.AUTHORED_BY},
+            )
+            job_id = cursor.lastrowid
+            name = conn.execute(
+                "SELECT name FROM wiki WHERE id = :id", {"id": wiki_id}
+            ).fetchone()["name"]
+            conn.commit()
     except ValueError as exc:  # deliberate rejection: the caller can fix it
         raise ToolError(str(exc)) from exc
 
-    payload: dict[str, Any] = {"wiki": name["name"], "files": files, "count": len(files)}
-    if not files:
-        payload["note"] = (
-            f"wiki {name['name']!r} has no live documents — nothing to export"
-        )
+    # After COMMIT: the job row is durable before the queue sees it, so a
+    # refusal cannot roll anything back — it lands in `enqueue_export`,
+    # which records the reason on the row the status tool reads.
+    from openmind import worker
+
+    worker.enqueue_export(job_id)
+    # Re-read instead of assuming "queued": a fast worker may already have
+    # finished, and a refused queue already recorded `failed`. The row is the
+    # truth — report what it says.
+    with db.connection() as conn:
+        status = conn.execute(
+            "SELECT status FROM export_job WHERE id = :id AND deleted_at IS NULL",
+            {"id": job_id},
+        ).fetchone()["status"]
+    return {"job_id": job_id, "wiki": name, "status": status}
+
+
+@mcp.tool()
+def export_wiki_status(job_id: int) -> dict[str, Any]:
+    """Read one export job: `queued`, `running`, `done`, or `failed`.
+
+    Returns `{"job_id", "wiki", "status"}` always; `path` and `files` (the
+    finished folder and its pages, relative to it) once `status` is `"done"`;
+    `error` once it is `"failed"`. Poll after `export_wiki` returns — the
+    row, not the queue, is the truth, so a crashed worker shows as a job
+    still `running` rather than a silent disappearance.
+
+    `queued` means the row exists and no worker has picked it up; `running`
+    means an attempt is in flight (a crash mid-flight leaves the job here
+    until a retry re-enters it — that is what the status means, not a
+    promise of progress).
+    """
+    if not isinstance(job_id, int) or isinstance(job_id, bool):
+        raise ToolError("job_id: must be an integer; export_wiki() returns one")
+    with db.connection() as conn:
+        row = conn.execute(
+            """
+            SELECT j.id, j.status, j.path, j.files_json, j.error, w.name AS wiki_name
+            FROM export_job j
+            JOIN wiki w ON w.id = j.wiki_id
+            WHERE j.id = :id AND j.deleted_at IS NULL
+            """,
+            {"id": job_id},
+        ).fetchone()
+    if row is None:
+        raise ToolError(f"job_id: no export job with id {job_id}; export_wiki() returns one")
+
+    payload: dict[str, Any] = {
+        "job_id": row["id"],
+        "wiki": row["wiki_name"],
+        "status": row["status"],
+    }
+    if row["status"] == JOB_DONE:
+        payload["path"] = row["path"]
+        payload["files"] = json.loads(row["files_json"]) if row["files_json"] else []
+        if not payload["files"]:
+            # The listing convention: an empty answer says why in `note`,
+            # so "nothing to export" never reads as "the job broke".
+            payload["note"] = f"wiki {row['wiki_name']!r} has no live documents — nothing was written"
+    elif row["status"] == JOB_FAILED:
+        payload["error"] = row["error"] or "failed with no recorded error"
     return payload

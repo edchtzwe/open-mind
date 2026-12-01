@@ -16,7 +16,7 @@ from typing import Iterator
 
 from openmind.config import get
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_PATH = "openmind.db"
 
 # Author stamped on every *_by column by the server's own writes. The store
@@ -25,6 +25,14 @@ DEFAULT_PATH = "openmind.db"
 # identity. Workers stamp WORKER below for background backfills.
 AUTHORED_BY = "open-mind"
 WORKER = "open-mind-worker"
+
+# export_job.status values — the CHECK constraint in schema.sql, spelled out
+# here so the tool surface and the worker share one spelling. The schema is
+# the contract; these names are it, in Python.
+JOB_QUEUED = "queued"
+JOB_RUNNING = "running"
+JOB_DONE = "done"
+JOB_FAILED = "failed"
 
 
 def read_schema() -> str:

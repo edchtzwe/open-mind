@@ -10,13 +10,14 @@ from __future__ import annotations
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from enum import StrEnum
 from importlib import resources
 from pathlib import Path
 from typing import Iterator
 
 from openmind.config import get
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DEFAULT_PATH = "openmind.db"
 
 # Author stamped on every *_by column by the server's own writes. The store
@@ -33,6 +34,27 @@ JOB_QUEUED = "queued"
 JOB_RUNNING = "running"
 JOB_DONE = "done"
 JOB_FAILED = "failed"
+
+
+class SubjectType(StrEnum):
+    """Every type an export_job row may carry as its subject.
+
+    The enum is the contract the schema deliberately does not enforce: a
+    CHECK would make each new member a table rebuild (SQLite cannot alter a
+    constraint in place), while plain TEXT lets a new subject type land as
+    code only. Writers must go through a member — a typo'd string never
+    reaches an INSERT. `subject_table` is the one place a type name becomes
+    a table name, so the worker's join and doctor's orphan sweep cannot
+    drift apart.
+    """
+
+    WIKI = "wiki"
+
+
+# subject_type -> the table its subject_id points into. One dict, both
+# consumers: doctor iterates it for the per-type orphan query, and nothing
+# may hardcode a table name beside it.
+SUBJECT_TABLES: dict[SubjectType, str] = {SubjectType.WIKI: "wiki"}
 
 
 def read_schema() -> str:

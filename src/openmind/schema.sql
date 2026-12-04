@@ -1,13 +1,20 @@
 -- open-mind schema — six tables plus the FTS index over section text.
 -- Approved 2026-11-21. Ships inside the package: db.bootstrap() applies this.
 --
--- Version: 3  (PRAGMA user_version is stamped at the end; bump both together)
+-- Version: 4  (PRAGMA user_version is stamped at the end; bump both together)
 -- v2: every *_at column gained its *_by counterpart — a timestamp with no
 --     author cannot answer "who wrote this". deleted_* stay paired by CHECK.
 -- v3: export_job — one row per queued wiki export, so a status call can tell
---     queued from running from done. No stores are in active use; the fleet
---     is rebuilt to v3 (there is no upgrade path — bootstrap() never re-runs
---     on a current store).
+--     queued from running from done.
+-- v4: export_job's wiki_id becomes a magic FK — subject_type + subject_id,
+--     no FK constraint, composite index instead. Polymorphic association, not
+--     EAV: the enum of valid types lives in code (db.SubjectType), the column
+--     stays plain TEXT so a new subject type never rebuilds the schema. No
+--     CHECK on subject_type: SQLite cannot alter a CHECK in place, so a
+--     constraint would make every new type a table rebuild. Orphans and
+--     unknown types are doctor's to find, not the schema's to forbid. No
+--     stores are in active use; the fleet is rebuilt to v4 (there is no
+--     upgrade path — bootstrap() never re-runs on a current store).
 
 CREATE TABLE wiki (
     id          INTEGER PRIMARY KEY,
@@ -116,34 +123,46 @@ CREATE INDEX document_created_at_idx ON document (created_at);
 CREATE INDEX document_cross_references_target_idx
     ON document_cross_references (target_document_id);
 
--- One row per queued wiki export. Durable truth for export_wiki_status:
--- Huey stays a scheduler that carries only the job id (results=False), and
--- its own rows cannot say "queued" between dequeue and finish — which is
--- exactly the window a status call has to answer. status moves
--- queued -> running -> done|failed; a Huey retry re-reads the row and runs
--- again from running. path and files_json are written once, by the worker,
--- when an export succeeds; error is written by whichever attempt failed last
--- (the worker's, or the enqueue path when the queue refuses the job) and is
--- cleared by the success that finally lands. Every *_at stays paired with
--- *_by (v2 rule); updated_* moves on each flip, so it is the audit trail of
--- who last touched the job.
+-- Magic FK (v4): one job row per queued export, pointing at whatever it
+-- exports. subject_type + subject_id replace wiki_id — no FK constraint,
+-- because SQLite has no way to reference "the table named by this column".
+-- The index covers both the worker's subject join and a
+-- "jobs for this subject" lookup; uniqueness of (type, id) is the subject
+-- table's primary key. subject_type stays plain TEXT on purpose: the valid
+-- values are the code-side SubjectType enum (db.SubjectType), so adding a
+-- type never rebuilds this table. Orphaned jobs and unknown types are
+-- doctor's findings.
+--
+-- The rest of the contract is unchanged: status moves queued -> running ->
+-- done|failed; a Huey retry re-reads the row and runs again from running.
+-- path and files_json are written once, by the worker, when an export
+-- succeeds; error is written by whichever attempt failed last (the worker's,
+-- or the enqueue path when the queue refuses the job) and is cleared by the
+-- success that finally lands. Every *_at stays paired with *_by (v2 rule);
+-- updated_* moves on each flip, so it is the audit trail of who last touched
+-- the job.
 CREATE TABLE export_job (
-    id          INTEGER PRIMARY KEY,
-    wiki_id     INTEGER NOT NULL REFERENCES wiki(id),
-    status      TEXT    NOT NULL DEFAULT 'queued'
-                CHECK (status IN ('queued', 'running', 'done', 'failed')),
-    path        TEXT,                       -- the finished folder, written on success only
-    files_json  TEXT,                       -- JSON array of paths inside that folder
-    error       TEXT,                       -- the last attempt's message, written on failure only
-    created_at  TEXT    NOT NULL,
-    created_by  TEXT    NOT NULL,
-    updated_at  TEXT    NOT NULL,
-    updated_by  TEXT    NOT NULL,
-    deleted_at  TEXT,
-    deleted_by  TEXT,
+    id           INTEGER PRIMARY KEY,
+    subject_type TEXT    NOT NULL,       -- db.SubjectType value; no CHECK — see v4 note
+    subject_id   INTEGER NOT NULL,       -- id in the table subject_type names
+    status       TEXT    NOT NULL DEFAULT 'queued'
+                 CHECK (status IN ('queued', 'running', 'done', 'failed')),
+    path         TEXT,                   -- the finished folder, written on success only
+    files_json   TEXT,                   -- JSON array of paths inside that folder
+    error        TEXT,                   -- the last attempt's message, written on failure only
+    created_at   TEXT    NOT NULL,
+    created_by   TEXT    NOT NULL,
+    updated_at   TEXT    NOT NULL,
+    updated_by   TEXT    NOT NULL,
+    deleted_at   TEXT,
+    deleted_by   TEXT,
     CHECK ((deleted_at IS NULL AND deleted_by IS NULL)
         OR (deleted_at IS NOT NULL AND deleted_by IS NOT NULL))
 );
+
+-- The magic FK's index: one lookup answers "subject join" and "jobs for
+-- this subject" alike.
+CREATE INDEX export_job_subject_idx ON export_job (subject_type, subject_id);
 
 -- embedding_health()'s pending count: the reconciler and semantic_search both
 -- ask "how many live sections have no vector yet" on every call.
@@ -151,4 +170,4 @@ CREATE INDEX section_pending_embedding_idx
     ON document_content_section (document_id)
     WHERE embedding IS NULL AND deleted_at IS NULL;
 
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;

@@ -242,16 +242,18 @@ def _export_root() -> Path:
 
 def _load_job(job_id: int) -> sqlite3.Row | None:
     """The job with its wiki name, or None when there is nothing to run:
-    a soft-deleted row, or a job whose wiki is gone from the join."""
+    a soft-deleted row, a job whose subject is not a wiki, or a job whose
+    wiki is gone from the join (an orphan — doctor's to find)."""
     with db.connection() as conn:
         return conn.execute(
             """
             SELECT j.id, j.status, w.name AS wiki_name
             FROM export_job j
-            JOIN wiki w ON w.id = j.wiki_id
+            JOIN wiki w ON w.id = j.subject_id
+                         AND j.subject_type = :subject_type
             WHERE j.id = :id AND j.deleted_at IS NULL
             """,
-            {"id": job_id},
+            {"id": job_id, "subject_type": db.SubjectType.WIKI},
         ).fetchone()
 
 

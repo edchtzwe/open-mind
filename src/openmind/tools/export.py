@@ -281,10 +281,17 @@ def export_wiki(wiki: str) -> dict[str, Any]:
             cursor = conn.execute(
                 """
                 INSERT INTO export_job
-                    (wiki_id, status, created_at, created_by, updated_at, updated_by)
-                VALUES (:wiki_id, :queued, :now, :by, :now, :by)
+                    (subject_type, subject_id, status,
+                     created_at, created_by, updated_at, updated_by)
+                VALUES (:subject_type, :subject_id, :queued, :now, :by, :now, :by)
                 """,
-                {"wiki_id": wiki_id, "queued": JOB_QUEUED, "now": now, "by": db.AUTHORED_BY},
+                {
+                    "subject_type": db.SubjectType.WIKI,
+                    "subject_id": wiki_id,
+                    "queued": JOB_QUEUED,
+                    "now": now,
+                    "by": db.AUTHORED_BY,
+                },
             )
             job_id = cursor.lastrowid
             name = conn.execute(
@@ -333,10 +340,11 @@ def export_wiki_status(job_id: int) -> dict[str, Any]:
             """
             SELECT j.id, j.status, j.path, j.files_json, j.error, w.name AS wiki_name
             FROM export_job j
-            JOIN wiki w ON w.id = j.wiki_id
+            JOIN wiki w ON w.id = j.subject_id
+                         AND j.subject_type = :subject_type
             WHERE j.id = :id AND j.deleted_at IS NULL
             """,
-            {"id": job_id},
+            {"id": job_id, "subject_type": db.SubjectType.WIKI},
         ).fetchone()
     if row is None:
         raise ToolError(f"job_id: no export job with id {job_id}; export_wiki() returns one")

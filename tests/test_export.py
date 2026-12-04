@@ -245,6 +245,25 @@ def test_export_wiki_enqueues_one_task_and_returns_queued(world, path):
     worker.huey.flush()
 
 
+def test_export_wiki_stores_the_subject_not_a_wiki_fk(world, store, path):
+    """v4 magic FK: the row carries subject_type + subject_id, and no
+    wiki_id column exists for a future subject type to collide with."""
+    payload = export_tools.export_wiki("test-wiki")
+
+    row = store.execute(
+        "SELECT subject_type, subject_id FROM export_job WHERE id = ?",
+        (payload["job_id"],),
+    ).fetchone()
+    assert row["subject_type"] == db.SubjectType.WIKI
+    assert row["subject_id"] == world["wiki"]
+    columns = {
+        r["name"]
+        for r in store.execute("PRAGMA table_info(export_job)").fetchall()
+    }
+    assert "wiki_id" not in columns
+    assert {"subject_type", "subject_id"} <= columns
+
+
 def test_status_before_the_worker_runs_says_queued(world, path):
     job_id = export_tools.export_wiki("test-wiki")["job_id"]
 

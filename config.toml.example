@@ -36,3 +36,8 @@ retry_backoff_seconds = 1
 queue_path = "huey.sqlite3"
 max_retries = 5
 retry_delay_seconds = 15
+
+[export]
+# Where finished wiki-export folders land, relative to the server's CWD.
+# Live will point this at an S3 prefix; the tools read it, never hardcode it.
+root = "exports"

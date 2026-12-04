@@ -52,7 +52,13 @@ def test_task_key_is_the_name_the_server_enqueues():
 
     assert task is worker.embed_sections.task_class
     assert task.__module__ == worker.TASK_MODULE == "openmind.worker"
-    assert list(worker.huey._registry._registry) == ["openmind.worker.embed_sections"]
+    # The export job registers beside the embed one, pinned the same way, so
+    # the registry holds exactly these two keys and nothing derived from
+    # `__name__`.
+    assert set(worker.huey._registry._registry) == {
+        "openmind.worker.embed_sections",
+        "openmind.worker.export_wiki_job",
+    }
 
 
 def test_enqueued_task_carries_the_pinned_name(path, store):

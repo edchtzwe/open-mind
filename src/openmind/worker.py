@@ -13,18 +13,22 @@ The Huey instance is module-level state, like `config.py`'s mtime memo and
 can enqueue, and a consumer process needs one stable task object to run.
 Tests swap `embed_sections`, not the queue.
 
-Consumer: `python -m openmind.worker` (one blocking HTTP call per batch).
+Consumer: `python -m openmind.worker` — embed batches and queued export jobs.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import shutil
+import sqlite3
+from pathlib import Path
 from typing import Any
 
 from huey import SqliteHuey
 
 from openmind import db, telemetry
+from openmind.db import JOB_DONE, JOB_FAILED, JOB_RUNNING
 from openmind.config import get
 from openmind.embedding import configured_embedder, vector_to_blob
 
@@ -32,6 +36,7 @@ QUEUE_NAME = "openmind-embed"
 DEFAULT_QUEUE_PATH = "huey.sqlite3"
 DEFAULT_MAX_RETRIES = 5
 DEFAULT_RETRY_DELAY_SECONDS = 15
+DEFAULT_EXPORT_ROOT = "exports"
 # One task per write; inside it, embed in batches so a document of ten
 # sections costs one network round trip, not ten.
 BATCH = 64
@@ -66,6 +71,7 @@ def _retry_delay() -> int:
 # in deserialisation with `not found in TaskRegistry` and nothing embedded.
 TASK_MODULE = "openmind.worker"
 TASK_NAME = "embed_sections"
+EXPORT_TASK_NAME = "export_wiki_job"
 
 
 @huey.task(name=TASK_NAME, __module__=TASK_MODULE, retries=_retries(), retry_delay=_retry_delay())
@@ -223,8 +229,214 @@ def pending_section_ids(conn: Any, limit: int = 1000) -> list[int]:
     return [row["id"] for row in rows]
 
 
+# --- queued wiki exports ---------------------------------------------------
+# The export_job row is the truth; Huey carries only the job id. The queue
+# cannot say "queued" between put and dequeue — that window, and every state
+# a status caller needs, lives in the row instead.
+
+
+def _export_root() -> Path:
+    """Where finished export folders land, relative to the process's CWD."""
+    return Path(str(get("export", "root") or DEFAULT_EXPORT_ROOT))
+
+
+def _load_job(job_id: int) -> sqlite3.Row | None:
+    """The job with its wiki name, or None when there is nothing to run:
+    a soft-deleted row, or a job whose wiki is gone from the join."""
+    with db.connection() as conn:
+        return conn.execute(
+            """
+            SELECT j.id, j.status, w.name AS wiki_name
+            FROM export_job j
+            JOIN wiki w ON w.id = j.wiki_id
+            WHERE j.id = :id AND j.deleted_at IS NULL
+            """,
+            {"id": job_id},
+        ).fetchone()
+
+
+def _mark_job_running(job_id: int) -> None:
+    """queued/failed -> running. Refuses a row that is gone rather than
+    reporting a flip that never happened: rowcount 0 is a lie detector."""
+    with db.connection() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE export_job SET status = :status, updated_at = :now, updated_by = :by
+            WHERE id = :id AND deleted_at IS NULL
+            """,
+            {"status": JOB_RUNNING, "now": db.utcnow(), "by": db.WORKER, "id": job_id},
+        )
+        if cursor.rowcount == 0:
+            raise ValueError(f"export job {job_id} no longer exists — not marking it running")
+        conn.commit()
+
+
+def _finish_job(
+    job_id: int,
+    status: str,
+    *,
+    path: str | None = None,
+    files_json: str | None = None,
+    error: str | None = None,
+) -> None:
+    """queued/running -> done|failed, the one place path/files/error are
+    written. `done` carries the folder and its file list and clears any
+    error; `failed` carries the message and leaves the (still NULL) folder
+    alone. A retry that fails again overwrites `error`, so it always holds
+    the last attempt's message. Also used by the enqueue path, where the
+    row is still `queued` when the queue refuses the job."""
+    with db.connection() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE export_job
+            SET status = :status, path = :path, files_json = :files_json,
+                error = :error, updated_at = :now, updated_by = :by
+            WHERE id = :id AND deleted_at IS NULL
+            """,
+            {
+                "status": status,
+                "path": path,
+                "files_json": files_json,
+                "error": error,
+                "now": db.utcnow(),
+                "by": db.WORKER,
+                "id": job_id,
+            },
+        )
+        if cursor.rowcount == 0:
+            raise ValueError(f"export job {job_id} no longer exists — not marking it {status}")
+        conn.commit()
+
+
+def _discard_tmp(tmp: Path, job_id: int) -> None:
+    """Remove a failed attempt's temp folder. Cleanup never raises: it must
+    not replace the exception that actually failed the job; a cleanup that
+    itself fails is logged (RULES.md: no swallowed errors)."""
+    try:
+        if tmp.exists():
+            shutil.rmtree(tmp)
+    except OSError as exc:
+        telemetry.log_event(
+            "export_job.cleanup_failed",
+            level=logging.WARNING,
+            job_id=job_id,
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+        )
+
+
+@huey.task(name=EXPORT_TASK_NAME, __module__=TASK_MODULE, retries=_retries(), retry_delay=_retry_delay())
+def export_wiki_job(job_id: int) -> None:
+    """Run one queued wiki export to completion, or fail it honestly.
+
+    Every attempt re-reads the row: `done` returns untouched (a duplicate
+    delivery is harmless), an absent job is logged and dropped, anything
+    else moves to `running` first — so a crash mid-flight shows as `running`
+    until the next attempt re-enters here, never as silent success.
+
+    Pages render into `<root>/.tmp-<job_id>` and are renamed to
+    `<root>/job-<job_id>` only after every file is written: the final path
+    exists if and only if the export succeeded, and a retried job replaces
+    its own folder wholesale rather than stacking files into it. A failed
+    attempt records `failed` + the error on the row, discards its temp
+    folder, then re-raises so Huey can decide whether to try again.
+    """
+    job = _load_job(job_id)
+    if job is None:
+        telemetry.log_event("export_job.absent", job_id=job_id)
+        return
+    if job["status"] == JOB_DONE:
+        return
+    _mark_job_running(job_id)
+
+    root = _export_root()
+    tmp = root / f".tmp-{job_id}"
+    final = root / f"job-{job_id}"
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        if tmp.exists():
+            # Left by an attempt that died mid-write. Same job, same folder:
+            # ours to clear, never to merge from.
+            shutil.rmtree(tmp)
+        tmp.mkdir(parents=True)
+        # Lazy: the MCP surface is not this process's business until a job runs.
+        from openmind.tools.export import render_wiki_pages
+
+        with db.connection() as conn:
+            pages = render_wiki_pages(conn, job["wiki_name"])
+        for page in pages:
+            target = tmp / page["path"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(page["content"], encoding="utf-8")
+        if final.exists():
+            # A prior attempt renamed then died before the flip: the folder is
+            # this job's own, so it is replaced wholesale — never merged into.
+            shutil.rmtree(final)
+        tmp.rename(final)
+        files = [page["path"] for page in pages]
+        _finish_job(job_id, JOB_DONE, path=str(final), files_json=json.dumps(files))
+        telemetry.log_event(
+            "export_job.done", job_id=job_id, wiki=job["wiki_name"], files=len(files)
+        )
+    except BaseException as exc:
+        telemetry.log_event(
+            "export_job.failed",
+            level=logging.WARNING,
+            job_id=job_id,
+            wiki=job["wiki_name"],
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+        )
+        try:
+            _finish_job(job_id, JOB_FAILED, error=f"{type(exc).__name__}: {exc}")
+        except Exception as flip_exc:  # the real failure outranks the status write
+            telemetry.log_event(
+                "export_job.status_write_failed",
+                level=logging.WARNING,
+                job_id=job_id,
+                error_type=type(flip_exc).__name__,
+                error_message=str(flip_exc),
+            )
+        _discard_tmp(tmp, job_id)
+        raise
+
+
+def enqueue_export(job_id: int) -> bool:
+    """Queue one export job. Called after the row is committed, never inside
+    its transaction — a refused queue must not undo the row: it records
+    `failed` with the reason and returns False, a truth the status tool can
+    report instead of a job stuck at `queued` forever."""
+    try:
+        export_wiki_job(job_id)
+    except Exception as exc:  # noqa: BLE001 — recorded on the row, then downgraded
+        telemetry.log_event(
+            "export.enqueue_failed",
+            level=logging.WARNING,
+            job_id=job_id,
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+        )
+        try:
+            _finish_job(
+                job_id,
+                JOB_FAILED,
+                error=f"the queue refused the job: {type(exc).__name__}: {exc}",
+            )
+        except Exception as flip_exc:  # the refusal itself is already logged above
+            telemetry.log_event(
+                "export_job.status_write_failed",
+                level=logging.WARNING,
+                job_id=job_id,
+                error_type=type(flip_exc).__name__,
+                error_message=str(flip_exc),
+            )
+        return False
+    return True
+
+
 def main() -> None:
-    """Run the consumer. Blocking forever; one section-batch per dequeue."""
+    """Run the consumer. Blocking forever: embed batches and export jobs,
+    one task per dequeue."""
     telemetry.configure()
     telemetry.log_event(
         "worker.starting",

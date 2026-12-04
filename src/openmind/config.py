@@ -42,6 +42,11 @@ _DEFAULTS: dict[str, Any] = {
         "max_retries": 5,
         "retry_delay_seconds": 15,
     },
+    "export": {
+        # Where finished export folders land, relative to CWD. In live this
+        # becomes an S3 prefix; the job row and the tools do not change.
+        "root": "exports",
+    },
 }
 
 _path = Path("config.toml")

@@ -16,10 +16,11 @@ from openmind import __version__
 # section — this string is its distillation, and test_mcp_surface.py pins its
 # substance. It rides on every initialize response, so keep it short.
 INSTRUCTIONS = """\
-open-mind is your persistent memory system: a wiki of full documents with \
-semantic, exact and table search, plus export. Register this MCP server to \
-read, write and search durable knowledge across sessions. It does NOT replace \
-your session memory (MEMORY.md or equivalent) — that still loads every session. \
+open-mind is your persistent knowledge base: a memory vault in wiki form — \
+full documents with semantic, exact and table search, plus export. Register \
+this MCP server to read, write and search durable knowledge across sessions. \
+It does NOT replace your session memory (MEMORY.md long-term, or daily/session \
+notes) — keep using those as you always have; open-mind never clears them. \
 When the user says "open mind" or refers to remembered material, start here \
 with list_wikis, then list_documents or semantic_search."""
 

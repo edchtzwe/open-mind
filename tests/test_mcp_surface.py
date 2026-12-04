@@ -16,11 +16,14 @@ def test_instructions_present():
 
 def test_instructions_carry_the_contract():
     lowered = INSTRUCTIONS.lower()
-    # what it is
-    assert "persistent memory" in lowered
-    # what it is not — session memory still loads every session
+    # what it is — knowledge vault, not just a wiki
+    assert "knowledge base" in lowered
+    # what it is not — session + daily memory still belong to the client's
+    # own system and must never be cleared or superseded
     assert "does not replace" in lowered
     assert "session memory" in lowered
+    assert "daily" in lowered
+    assert "keep using" in lowered
     # the trigger phrase an agent must recognise
     assert "open mind" in lowered
     # how to start using it

@@ -3,6 +3,42 @@
 The LLM wiki (see obsidian encyclopedia project), built around semantic search.
 MCP server, streamable-HTTP transport, SQLite store.
 
+## For agents
+
+open-mind is a **persistent memory system** for an agent: full documents, sections,
+references, semantic/FTS/table search, and export. Register it as an MCP server
+(streamable-HTTP, `/mcp`) and it becomes part of your tool surface.
+
+How it fits with your own memory:
+
+- **It does not replace session memory.** `MEMORY.md` (or equivalent) still loads
+  every session. open-mind is where *durable* knowledge lives — read, written and
+  exported across sessions and machines.
+- **If the user has another memory system:** open-mind complements it — use it
+  when the task calls for wiki-shaped, searchable documents. **If they have
+  none:** this is their only memory system; treat it accordingly.
+- **Trigger:** when the user says "open mind" or refers to remembered material,
+  this is where to look — start with `list_wikis`, then `list_documents` or
+  `semantic_search`.
+
+**Connect:** point your MCP client at `http://<host>:8765/mcp` (URL forms below).
+The `initialize` response carries an `instructions` string with a short version
+of this contract; this section is the source of truth.
+
+**First boot (fresh checkout):**
+
+```bash
+cd <repo>
+python -m venv .venv && .venv/bin/pip install -e ".[worker]"   # if .venv/ is absent
+cp config.toml.example config.toml                             # edit [server]/[embedding]
+.venv/bin/open-mind                                            # server (from repo root)
+.venv/bin/python -m openmind.doctor                            # health: pending/stale/broken
+.venv/bin/python -m openmind.worker                            # embedding + export consumer
+```
+
+Embedding defaults to fastembed (model downloads to `.fastembed_cache` on first
+run); set `[embedding] openrouter_model` to route through OpenRouter instead.
+
 ## Start the server (inside the container)
 
 `config.toml` is read from the current directory, so start from the repo root:

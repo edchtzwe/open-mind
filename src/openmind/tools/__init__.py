@@ -22,7 +22,8 @@ this MCP server to read, write and search durable knowledge across sessions. \
 It does NOT replace your session memory (MEMORY.md long-term, or daily/session \
 notes) — keep using those as you always have; open-mind never clears them. \
 When the user says "open mind" or refers to remembered material, start here \
-with list_wikis, then list_documents or semantic_search."""
+with list_wikis, then list_documents or semantic_search. Searches return up \
+to 10 rows with a next_offset — continue from it rather than re-asking."""
 
 mcp = MCPServer("open-mind", version=__version__, instructions=INSTRUCTIONS)
 

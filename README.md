@@ -33,6 +33,16 @@ from `[server]` in `config.toml` (default 8765; URL forms below). The
 `initialize` response carries an `instructions` string with a short version of
 this contract; this section is the source of truth.
 
+**Search is capped, targeted reads are not.** `semantic_search`, `fts_search`
+and `log_recall` return at most 10 rows by default (`limit` up to 100) inside
+an envelope — `count` (this page), `full_result_count` (everything that
+matched), `limit`, `offset`, `next_offset`. Continue with `next_offset`; it is
+`null` when the set is exhausted. Never re-run a search to work out where you
+were — the payload already says. Direct reads (`read_document`,
+`table_search`, `list_*`) are targeted by id or name and return everything
+asked for; follow a search hit with `read_document(document_id)` for the full
+document.
+
 **First boot (fresh checkout):**
 
 ```bash

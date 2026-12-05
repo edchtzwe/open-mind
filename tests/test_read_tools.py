@@ -320,8 +320,41 @@ def test_log_recall_on_a_store_without_a_root_log(store, path):
     assert read_tools.log_recall() == {
         "entries": [],
         "count": 0,
+        "full_result_count": 0,
+        "limit": 50,
+        "offset": 0,
+        "next_offset": None,
         "note": "the store has no log yet — nothing has been written",
     }
+
+
+def test_log_recall_pages_through_the_envelope(world, path):
+    listing = read_tools.log_recall(limit=1)
+
+    assert listing["count"] == 1
+    assert listing["full_result_count"] == 2
+    assert listing["offset"] == 0
+    assert listing["next_offset"] == 1
+    # The newest entry comes first; paging forward reaches the older one.
+    assert listing["entries"][0]["entry"] == "Wrote 'Alpha Notes'."
+
+    second = read_tools.log_recall(limit=1, offset=1)
+    assert second["entries"][0]["entry"] == "Created wiki 'test-wiki'."
+    assert second["next_offset"] is None
+
+    past = read_tools.log_recall(limit=1, offset=5)
+    assert past["entries"] == []
+    assert past["full_result_count"] == 2
+    assert "offset 5" in past["note"]
+
+
+def test_log_recall_rejects_a_page_it_cannot_honour(world, path):
+    with pytest.raises(ToolError, match="limit"):
+        read_tools.log_recall(limit=101)
+    with pytest.raises(ToolError, match="limit"):
+        read_tools.log_recall(limit=0)
+    with pytest.raises(ToolError, match="offset"):
+        read_tools.log_recall(offset=-1)
 
 
 def test_listings_on_an_empty_store_say_so(tmp_path, monkeypatch):
@@ -511,8 +544,56 @@ def test_table_search_rejects_a_non_integer_id(store, path):
         read_tools.table_search("test-wiki")
 
 
-def test_table_search_notes_an_empty_filter_result(store, path):
+def test_fts_search_notes_an_empty_filter_result(store, path):
     result = read_tools.table_search(1, contains="wombat")
 
     assert result["count"] == 0
     assert "contains 'wombat'" in result["note"]
+
+
+# --- search envelope --------------------------------------------------------
+
+
+def _seed_fts_sections(store, n: int) -> None:
+    document_id = _document(store, 1, "document", "Paging Notes")
+    for position in range(1, n + 1):
+        _section_row(store, document_id, position, "Paging", f"wombat section {position}")
+
+
+def test_fts_search_pages_with_the_envelope(store, path):
+    _seed_fts_sections(store, 12)
+
+    first = read_tools.fts_search("wombat", limit=10)
+    assert first["count"] == 10
+    assert first["full_result_count"] == 12
+    assert first["limit"] == 10
+    assert first["offset"] == 0
+    assert first["next_offset"] == 10
+
+    second = read_tools.fts_search("wombat", limit=10, offset=10)
+    assert second["count"] == 2
+    assert second["next_offset"] is None
+    first_ids = {m["section_id"] for m in first["matches"]}
+    assert first_ids.isdisjoint(m["section_id"] for m in second["matches"])
+
+    past = read_tools.fts_search("wombat", limit=10, offset=20)
+    assert past["matches"] == []
+    assert past["full_result_count"] == 12
+    assert "offset 20" in past["note"]
+
+
+def test_fts_search_validates_the_page(store, path):
+    with pytest.raises(ToolError, match="limit"):
+        read_tools.fts_search("kestrel", limit=101)
+    with pytest.raises(ToolError, match="limit"):
+        read_tools.fts_search("kestrel", limit=0)
+    with pytest.raises(ToolError, match="offset"):
+        read_tools.fts_search("kestrel", offset=-1)
+
+
+def test_targeted_reads_stay_unpaged(store, path):
+    """table_search is a direct read by id: no envelope, everything returned."""
+    listing = read_tools.table_search(1)
+    assert "next_offset" not in listing
+    assert "full_result_count" not in listing
+    assert listing["count"] == len(listing["rows"])

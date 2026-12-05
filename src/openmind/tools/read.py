@@ -36,7 +36,24 @@ _SINCE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 # --- plumbing --------------------------------------------------------------
 
 
-def _listing(key: str, rows: list[dict[str, Any]], note: str = "") -> dict[str, Any]:
+def _page(limit: Any, offset: Any) -> tuple[int, int]:
+    """Validate the pagination pair every capped search shares."""
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
+        raise ToolError("limit: must be an integer >= 1 and <= 100")
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ToolError("offset: must be an integer >= 0")
+    return limit, offset
+
+
+def _listing(
+    key: str,
+    rows: list[dict[str, Any]],
+    note: str = "",
+    *,
+    total: int | None = None,
+    offset: int | None = None,
+    limit: int | None = None,
+) -> dict[str, Any]:
     """A result set that reads as an answer even when it is empty.
 
     An empty list converts to NO text block on the wire — the agent saw
@@ -44,10 +61,34 @@ def _listing(key: str, rows: list[dict[str, Any]], note: str = "") -> dict[str, 
     listing is therefore an object with a count, and an empty one says why in
     `note`. The key names the rows (`wikis`, `documents`, `matches`), so the
     shape is the same for every list tool.
+
+    A paged tool (`semantic_search`, `fts_search`, `log_recall`) passes
+    `total`, `offset` and `limit`, and the payload gains the envelope:
+    `full_result_count` (the whole match set after any threshold, before the
+    slice), `limit`, `offset` and `next_offset`. `next_offset` is the offset to
+    pass for the next page and is `null` once the set is exhausted, so an agent
+    continues from the payload instead of re-deriving where it was. Targeted
+    reads pass nothing and keep their flat shape.
     """
     payload: dict[str, Any] = {key: rows, "count": len(rows)}
-    if note and not rows:
-        payload["note"] = note
+    if offset is None:
+        if note and not rows:
+            payload["note"] = note
+        return payload
+
+    full = total if total is not None else len(rows)
+    payload["full_result_count"] = full
+    payload["limit"] = limit
+    payload["offset"] = offset
+    payload["next_offset"] = offset + len(rows) if offset + len(rows) < full else None
+    if not rows:
+        if full:
+            payload["note"] = (
+                f"no rows at offset {offset} — full_result_count is {full}; "
+                "start again from offset 0"
+            )
+        elif note:
+            payload["note"] = note
     return payload
 
 
@@ -248,18 +289,20 @@ def read_document(document_id: int, include_cross_reference_content: bool = Fals
 
 
 @mcp.tool()
-def log_recall(since: str | None = None, limit: int = 50) -> dict[str, Any]:
+def log_recall(since: str | None = None, limit: int = 50, offset: int = 0) -> dict[str, Any]:
     """Read the store's single log, oldest first: what every write did.
 
-    Returns `{"entries": [...], "count": N}`. `since` is an ISO-8601 date or
-    timestamp (`2026-11-22` works); `limit` caps the returned entries and keeps
-    the newest ones. Each entry carries its progress document as
-    `{document_id, title, wiki}` — read that document for the detail. Every
+    Returns the paged envelope `{"entries": [...], "count": N,
+    "full_result_count": M, "limit": L, "offset": O, "next_offset": P}`.
+    `since` is an ISO-8601 date or timestamp (`2026-11-22` works); `limit`
+    caps the returned entries and keeps the newest ones (default 50, max 100);
+    `offset` pages forward and `next_offset` is the offset to continue with —
+    `null` when the log is exhausted. Each entry carries its progress document
+    as `{document_id, title, wiki}` — read that document for the detail. Every
     write now owns exactly one progress record; only entries older than that
     invariant carry `null`. This is the session's opening read.
     """
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
-        raise ToolError("limit: must be an integer >= 1")
+    _page(limit, offset)
     if since is not None:
         if not isinstance(since, str) or not _SINCE.match(since.strip()):
             raise ToolError("since: must be an ISO-8601 date or timestamp, e.g. 2026-11-22")
@@ -275,7 +318,26 @@ def log_recall(since: str | None = None, limit: int = 50) -> dict[str, Any]:
             """
         ).fetchone()
         if log is None:
-            return _listing("entries", [], "the store has no log yet — nothing has been written")
+            return _listing(
+                "entries",
+                [],
+                "the store has no log yet — nothing has been written",
+                total=0,
+                offset=offset,
+                limit=limit,
+            )
+
+        since_value = since.strip() if since else None
+        total = conn.execute(
+            """
+            SELECT COUNT(*) AS n
+            FROM document_content_section
+            WHERE document_id = :id
+              AND deleted_at IS NULL
+              AND (:since IS NULL OR created_at >= :since)
+            """,
+            {"id": log["id"], "since": since_value},
+        ).fetchone()["n"]
 
         rows = conn.execute(
             """
@@ -285,12 +347,13 @@ def log_recall(since: str | None = None, limit: int = 50) -> dict[str, Any]:
               AND deleted_at IS NULL
               AND (:since IS NULL OR created_at >= :since)
             ORDER BY created_at DESC, position DESC
-            LIMIT :limit
+            LIMIT :limit OFFSET :offset
             """,
             {
                 "id": log["id"],
-                "since": since.strip() if since else None,
+                "since": since_value,
                 "limit": limit,
+                "offset": offset,
             },
         ).fetchall()
 
@@ -337,6 +400,9 @@ def log_recall(since: str | None = None, limit: int = 50) -> dict[str, Any]:
         "entries",
         entries,
         f"no log entries since {since.strip()}" if since else "the log is empty",
+        total=total,
+        offset=offset,
+        limit=limit,
     )
 
 
@@ -346,13 +412,25 @@ def log_recall(since: str | None = None, limit: int = 50) -> dict[str, Any]:
 
 
 @mcp.tool()
-def semantic_search(query: str, wiki: str | None = None) -> dict[str, Any]:
+def semantic_search(
+    query: str,
+    wiki: str | None = None,
+    limit: int = 10,
+    offset: int = 0,
+    min_score: float | None = None,
+) -> dict[str, Any]:
     """Vector match over section embeddings — the default search.
 
-    Returns `{"matches": [...], "count": N}`, best match first; each match is a
-    whole section carrying its document and wiki so the caller can follow up
-    with `read_document`. `count: 0` comes with a `note` that says whether the
-    store has no embeddings yet or the worker is still catching up.
+    Returns the paged envelope `{"matches": [...], "count": N,
+    "full_result_count": M, "limit": L, "offset": O, "next_offset": P}`, best
+    match first; each match is a whole section carrying its document and wiki
+    so the caller can follow up with `read_document`. `count` is this page
+    (default 10, max 100), `full_result_count` is every match after
+    `min_score`, and `next_offset` is the offset to continue with — `null`
+    once the set is exhausted. `min_score` (cosine, -1..1) drops weaker matches
+    before the page is cut, so paging stays stable under a threshold.
+    `count: 0` comes with a `note` that says whether the store has no
+    embeddings yet or the worker is still catching up.
 
     The health gate runs first: vectors from a different model than the one
     configured are not comparable, so model drift refuses loudly with the
@@ -367,6 +445,12 @@ def semantic_search(query: str, wiki: str | None = None) -> dict[str, Any]:
     """
     if not isinstance(query, str) or not query.strip():
         raise ToolError("query: must be a non-empty string")
+    _page(limit, offset)
+    if min_score is not None:
+        if isinstance(min_score, bool) or not isinstance(min_score, (int, float)):
+            raise ToolError("min_score: must be a number between -1 and 1")
+        if not -1.0 <= float(min_score) <= 1.0:
+            raise ToolError("min_score: must be a number between -1 and 1")
 
     try:
         with db.connection() as conn:
@@ -415,7 +499,7 @@ def semantic_search(query: str, wiki: str | None = None) -> dict[str, Any]:
                     "no section in the store is embedded yet — write a document and the "
                     "worker will embed it"
                 )
-            return _listing("matches", [], note)
+            return _listing("matches", [], note, total=0, offset=offset, limit=limit)
 
         query_vector = _embed_query(query.strip())
         scored: list[tuple[float, sqlite3.Row]] = []
@@ -438,6 +522,12 @@ def semantic_search(query: str, wiki: str | None = None) -> dict[str, Any]:
         raise ToolError(str(exc)) from exc
 
     scored.sort(key=lambda pair: pair[0], reverse=True)
+    if min_score is not None:
+        scored = [pair for pair in scored if pair[0] >= min_score]
+        note = "" if scored else f"no section scored >= {min_score}"
+    else:
+        note = ""
+    page = scored[offset : offset + limit]
     return _listing(
         "matches",
         [
@@ -451,8 +541,12 @@ def semantic_search(query: str, wiki: str | None = None) -> dict[str, Any]:
                 "heading": row["heading"],
                 "body": row["body"],
             }
-            for score, row in scored
+            for score, row in page
         ],
+        note,
+        total=len(scored),
+        offset=offset,
+        limit=limit,
     )
 
 
@@ -511,13 +605,22 @@ def _cosine(a: list[float], b: list[float]) -> float:
 
 
 @mcp.tool()
-def fts_search(query: str, wiki: str | None = None) -> dict[str, Any]:
+def fts_search(
+    query: str,
+    wiki: str | None = None,
+    limit: int = 10,
+    offset: int = 0,
+) -> dict[str, Any]:
     """Exact-token match over section heading+body via FTS5.
 
-    Returns `{"matches": [...], "count": N}`; each match carries `section_id`,
-    `document_id`, `document_title`, `wiki`, `position`, `heading`, `body` and
-    `score` — the negated bm25 rank, so a higher score is a better match.
-    Sections come back whole, the same unit `semantic_search` returns.
+    Returns the paged envelope `{"matches": [...], "count": N,
+    "full_result_count": M, "limit": L, "offset": O, "next_offset": P}`;
+    each match carries `section_id`, `document_id`, `document_title`, `wiki`,
+    `position`, `heading`, `body` and `score` — the negated bm25 rank, so a
+    higher score is a better match. Sections come back whole, the same unit
+    `semantic_search` returns. `count` is this page (default 10, max 100),
+    `full_result_count` is every match, and `next_offset` is the offset to
+    continue with — `null` once the set is exhausted.
 
     `query` is FTS5 query syntax: bare words, `"quoted phrases"`, `AND`/`OR`/
     `NOT`. Punctuation that FTS5 cannot parse comes back as
@@ -530,6 +633,7 @@ def fts_search(query: str, wiki: str | None = None) -> dict[str, Any]:
     """
     if not isinstance(query, str) or not query.strip():
         raise ToolError("query: must be a non-empty string")
+    _page(limit, offset)
 
     try:
         with db.connection() as conn:
@@ -575,10 +679,11 @@ def fts_search(query: str, wiki: str | None = None) -> dict[str, Any]:
                     note = "the store has no live sections yet — nothing to match"
                 else:
                     note = f"no live section matches {query!r}"
-                return _listing("matches", [], note)
+                return _listing("matches", [], note, total=0, offset=offset, limit=limit)
     except ValueError as exc:  # deliberate rejection: the caller can fix it
         raise ToolError(str(exc)) from exc
 
+    page = rows[offset : offset + limit]
     return _listing(
         "matches",
         [
@@ -592,8 +697,12 @@ def fts_search(query: str, wiki: str | None = None) -> dict[str, Any]:
                 "body": row["body"],
                 "score": float(round(-row["rank"], 6)),
             }
-            for row in rows
+            for row in page
         ],
+        "",
+        total=len(rows),
+        offset=offset,
+        limit=limit,
     )
 
 

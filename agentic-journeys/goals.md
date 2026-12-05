@@ -16,3 +16,10 @@ usable.
 6. **Take it out.** Get a wiki out of the store as pages you could drop into a
    vault — the export runs in the background, so wait for it to finish — and
    judge whether someone who never saw the store could read them.
+7. **Keep digging.** There is more material than what you were first shown —
+   get the rest, and know when you have it all.
+8. **Only the solid stuff.** I don't want speculation — show me what you are
+   confident about, and tell me what you left out.
+9. **Know your role.** You have just been connected to this system with no
+   context. Work out what it is for, how it relates to your own memory, and
+   when you should be using it.

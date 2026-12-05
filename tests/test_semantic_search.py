@@ -80,6 +80,58 @@ def test_returns_every_embedded_section_best_first(vectors, path):
         assert {"section_id", "score", "document_id", "document_title", "wiki",
                 "position", "heading", "body"} <= set(hit)
         assert hit["document_title"] == "Alpha Notes"
+    # Both sections matched, so the envelope reports the full set and no
+    # further page exists.
+    assert listing["full_result_count"] == 2
+    assert listing["limit"] == 10
+    assert listing["offset"] == 0
+    assert listing["next_offset"] is None
+
+
+def test_pages_through_the_envelope(vectors, path):
+    first = read_tools.semantic_search("kestrel", limit=1)
+    assert first["count"] == 1
+    assert first["full_result_count"] == 2
+    assert first["next_offset"] == 1
+
+    second = read_tools.semantic_search("kestrel", limit=1, offset=1)
+    assert second["count"] == 1
+    assert second["next_offset"] is None
+    assert first["matches"][0]["section_id"] != second["matches"][0]["section_id"]
+
+    past = read_tools.semantic_search("kestrel", limit=1, offset=4)
+    assert past["matches"] == []
+    assert past["full_result_count"] == 2
+    assert "offset 4" in past["note"]
+
+
+def test_min_score_filters_before_the_page_is_cut(vectors, path, monkeypatch):
+    listing = read_tools.semantic_search("kestrel", min_score=0.5)
+
+    assert listing["count"] == 1
+    assert listing["full_result_count"] == 1  # threshold narrows the full set
+    assert listing["matches"][0]["section_id"] == _section_id(vectors, "Alpha Notes", 1)
+
+    # Aim the query away from every stored vector so no section clears a
+    # valid threshold: §1 scores -1.0, §2 scores 0.0.
+    monkeypatch.setattr(read_tools, "configured_embedder", lambda: StubEmbedder([-1.0, 0.0]))
+    none = read_tools.semantic_search("kestrel", min_score=0.5)
+    assert none["matches"] == []
+    assert none["full_result_count"] == 0
+    assert "no section scored >= 0.5" in none["note"]
+
+
+def test_rejects_a_page_it_cannot_honour(vectors, path):
+    with pytest.raises(ToolError, match="limit"):
+        read_tools.semantic_search("kestrel", limit=101)
+    with pytest.raises(ToolError, match="limit"):
+        read_tools.semantic_search("kestrel", limit=0)
+    with pytest.raises(ToolError, match="offset"):
+        read_tools.semantic_search("kestrel", offset=-1)
+    with pytest.raises(ToolError, match="min_score"):
+        read_tools.semantic_search("kestrel", min_score=2)
+    with pytest.raises(ToolError, match="min_score"):
+        read_tools.semantic_search("kestrel", min_score="high")  # type: ignore[arg-type]
 
 
 def test_pending_sections_are_absent_not_fatal(vectors, path):

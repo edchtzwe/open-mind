@@ -1,0 +1,33 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+config.toml
+*.egg-info/
+dist/
+build/
+.fastembed_cache/
+
+# runtime
+*.log
+openmind-server.out
+
+# wiki export folders — one per job, written by the worker
+exports/
+
+# test stores — the fixture deletes these, and WAL leaves journals beside them
+*.db
+*.db-wal
+*.db-shm
+
+# local probe and smoke artefacts
+.run/
+
+# huey queue — pending embed tasks, rebuilt by doctor --reconcile
+huey.sqlite3
+huey.sqlite3-wal
+huey.sqlite3-shm
+
+# agentic-journeys: live run artifacts, never committed
+agentic-journeys/runs/
+agentic-journeys/serve.out

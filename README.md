@@ -33,6 +33,11 @@ from `[server]` in `config.toml` (default 8765; URL forms below). The
 `initialize` response carries an `instructions` string with a short version of
 this contract; this section is the source of truth.
 
+**Connection rejected?** Check `[server] host` in `config.toml`. The example
+ships `127.0.0.1` (loopback only). If open-mind runs in a container and a peer
+needs to reach it, set `host = "0.0.0.0"` — config edits are picked up on the
+next tool call, no restart.
+
 **Search is capped, targeted reads are not.** `semantic_search`, `fts_search`
 and `log_recall` return at most 10 rows by default (`limit` up to 100) inside
 an envelope — `count` (this page), `full_result_count` (everything that
@@ -129,7 +134,7 @@ container name or IP exactly as listed above, not a DNS alias you invent.
 
 ## Tools
 
-Eleven tools. The read surface, the write path, both searches and export are
+Twelve tools. The read surface, the write path, both searches and export are
 implemented.
 
 | Tool | Purpose |

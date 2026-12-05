@@ -31,3 +31,4 @@ huey.sqlite3-shm
 # agentic-journeys: live run artifacts, never committed
 agentic-journeys/runs/
 agentic-journeys/serve.out
+agentic-journeys/suite.out

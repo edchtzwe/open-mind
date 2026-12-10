@@ -15,8 +15,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from openmind import telemetry
 from openmind.tools import mcp
-from openmind.write import WriteFailed, WriteRejected
+from openmind.write import DeleteRejected, WriteFailed, WriteRejected
 from openmind.write import create_wiki as commit_wiki
+from openmind.write import delete_document as commit_delete_document
+from openmind.write import delete_section as commit_delete_section
+from openmind.write import delete_wiki as commit_delete_wiki
 from openmind.write import write_document as commit_document
 
 
@@ -38,6 +41,89 @@ async def create_wiki(name: str) -> dict:
             level=logging.WARNING,
             tool="create_wiki",
             error_type="WriteRejected",
+            error_message=str(exc),
+        )
+        raise ToolError(f"{exc.field}: {exc.reason}") from exc
+    except WriteFailed as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@mcp.tool()
+async def delete_wiki(wiki: str | int) -> dict:
+    """Soft-delete one wiki: it, its documents and their sections, atomically.
+
+    `wiki` is a name (case-insensitive) or a positive integer id. One
+    transaction stamps the wiki and every live document under it, stamps
+    every live section of those documents, hard-deletes their cross-reference
+    edges, and appends one root log entry naming what was deleted. Progress
+    and log documents under the wiki go with it — only the root log itself is
+    untouchable. The rows stay in the store, so nothing is unrecoverable;
+    reads stop showing them immediately. Every failure rolls the whole
+    deletion back.
+    """
+    try:
+        return await commit_delete_wiki(wiki)
+    except DeleteRejected as exc:
+        telemetry.log_event(
+            "delete_wiki.rejected",
+            level=logging.WARNING,
+            tool="delete_wiki",
+            error_type="DeleteRejected",
+            error_message=str(exc),
+        )
+        raise ToolError(f"{exc.field}: {exc.reason}") from exc
+    except WriteFailed as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@mcp.tool()
+async def delete_document(document_id: int) -> dict:
+    """Soft-delete one document and all of its sections, atomically.
+
+    `document_id` is a positive integer id (from list_documents or a write).
+    One transaction stamps the document and every live section under it,
+    hard-deletes its cross-reference edges, and appends one root log entry.
+    Progress documents are insert-only and the root log is system-only, so
+    both are refused with the reason; a root document cannot be deleted.
+    The id must be live — a hidden document is already deleted. Every
+    failure rolls the whole deletion back.
+    """
+    try:
+        return await commit_delete_document(document_id)
+    except DeleteRejected as exc:
+        telemetry.log_event(
+            "delete_document.rejected",
+            level=logging.WARNING,
+            tool="delete_document",
+            error_type="DeleteRejected",
+            error_message=str(exc),
+        )
+        raise ToolError(f"{exc.field}: {exc.reason}") from exc
+    except WriteFailed as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@mcp.tool()
+async def delete_section(section_id: int) -> dict:
+    """Soft-delete one section, atomically.
+
+    `section_id` is a positive integer id (from read_document, a search or
+    table_search). One transaction stamps only that section and appends one
+    root log entry — nothing else is touched, and sections carry no
+    references of their own. Its position is kept as a free slot: survivors
+    are not renumbered, reads flow straight over the gap, the section can be
+    restored into place, and a new section may claim the same position.
+    Sections of the root log are untouchable; the log is system-only. Every
+    failure rolls the whole deletion back.
+    """
+    try:
+        return await commit_delete_section(section_id)
+    except DeleteRejected as exc:
+        telemetry.log_event(
+            "delete_section.rejected",
+            level=logging.WARNING,
+            tool="delete_section",
+            error_type="DeleteRejected",
             error_message=str(exc),
         )
         raise ToolError(f"{exc.field}: {exc.reason}") from exc

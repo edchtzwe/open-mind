@@ -6,6 +6,12 @@ the document, its sections, its progress record, the root log entry and the
 cross-reference edges all land or none of them do. A rolled-back write leaves
 no trace in the store by design, which is why failures go to telemetry
 (stderr/JSON) instead of the log document.
+
+`delete_wiki`, `delete_document` and `delete_section` follow the same rule:
+one request, one transaction, one root log entry. Deletion is soft — the
+rows are stamped, not dropped — so reads (which filter `deleted_at`) hide
+them immediately while the data stays recoverable and the section position
+slot stays free.
 """
 
 from __future__ import annotations
@@ -222,6 +228,353 @@ async def create_wiki(request: Any, *, write_id: str | None = None) -> dict[str,
                 raise WriteFailed(attempt, errors) from exc
             await asyncio.sleep(_backoff())
     raise WriteFailed(attempts, errors)  # unreachable; keeps the type honest
+
+
+# --- deletions --------------------------------------------------------------
+#
+# Soft delete, one transaction each: stamp `deleted_at`/`deleted_by` on the
+# target and cascade to whatever is live beneath it, then append one root-log
+# entry naming what went. Reads filter on `deleted_at`, so a stamped row is
+# gone from every listing, search and reference — the row itself survives so
+# nothing is unrecoverable and the position slot stays free to restore into.
+
+_DELETE_WIKI = """
+    UPDATE wiki
+       SET deleted_at = :now, deleted_by = :by, updated_at = :now, updated_by = :by
+     WHERE id = :id AND deleted_at IS NULL
+"""
+
+_DELETE_WIKI_DOCUMENTS = """
+    UPDATE document
+       SET deleted_at = :now, deleted_by = :by, updated_at = :now, updated_by = :by
+     WHERE wiki_id = :id AND deleted_at IS NULL
+"""
+
+_DELETE_SECTIONS_BY_DOCUMENT = """
+    UPDATE document_content_section
+       SET deleted_at = :now, deleted_by = :by, updated_at = :now, updated_by = :by
+     WHERE document_id IN (SELECT id FROM document WHERE wiki_id = :id)
+       AND deleted_at IS NULL
+"""
+
+_DELETE_EDGES_BY_DOCUMENT = """
+    DELETE FROM document_cross_references
+     WHERE source_document_id IN (SELECT id FROM document WHERE wiki_id = :id)
+        OR target_document_id IN (SELECT id FROM document WHERE wiki_id = :id)
+"""
+
+_DELETE_DOCUMENT = """
+    UPDATE document
+       SET deleted_at = :now, deleted_by = :by, updated_at = :now, updated_by = :by
+     WHERE id = :id AND deleted_at IS NULL
+"""
+
+_DELETE_SECTIONS_OF_DOCUMENT = """
+    UPDATE document_content_section
+       SET deleted_at = :now, deleted_by = :by, updated_at = :now, updated_by = :by
+     WHERE document_id = :id AND deleted_at IS NULL
+"""
+
+_DELETE_EDGES_OF_DOCUMENT = """
+    DELETE FROM document_cross_references
+     WHERE source_document_id = :id OR target_document_id = :id
+"""
+
+_DELETE_SECTION = """
+    UPDATE document_content_section
+       SET deleted_at = :now, deleted_by = :by, updated_at = :now, updated_by = :by
+     WHERE id = :id AND deleted_at IS NULL
+"""
+
+
+class DeleteRejected(Exception):
+    """Deterministic refusal — the same request cannot succeed on a retry."""
+
+    def __init__(self, field: str, reason: str) -> None:
+        self.field = field
+        self.reason = reason
+        super().__init__(f"{field}: {reason}")
+
+
+def _target_int(value: Any, field: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise DeleteRejected(field, "must be a positive integer")
+    return value
+
+
+def _count(conn: sqlite3.Connection, sql: str, params: dict[str, Any]) -> int:
+    return conn.execute(sql, params).fetchone()["n"]
+
+
+async def delete_wiki(request: Any, *, write_id: str | None = None) -> dict[str, Any]:
+    """Validate once, then commit one wiki deletion, retried only when
+    transient. Raises on failure.
+
+    `request` is a name string or {"id": int}. A name resolves
+    case-insensitively; a wiki id resolves directly. The transaction stamps
+    the wiki, every live document under it and every live section of those
+    documents, hard-deletes their cross-reference edges, and appends one root
+    log entry. Progress and log documents under the wiki go with it — only
+    the root log itself is untouchable. Nothing is embedded again.
+    """
+    return await _delete_request(request, "delete_wiki", _commit_delete_wiki)
+
+
+async def delete_document(request: Any, *, write_id: str | None = None) -> dict[str, Any]:
+    """Validate once, then commit one document deletion, retried only when
+    transient. Raises on failure.
+
+    `request` is a positive integer document id. The transaction stamps the
+    document and every live section under it, hard-deletes its cross-reference
+    edges, and appends one root log entry. Progress and log documents are
+    refused: progress is insert-only, the root log is system-only, and a root
+    document is no one's to delete. The id must be live — a hidden document
+    is already deleted.
+    """
+    return await _delete_request(request, "delete_document", _commit_delete_document)
+
+
+async def delete_section(request: Any, *, write_id: str | None = None) -> dict[str, Any]:
+    """Validate once, then commit one section deletion, retried only when
+    transient. Raises on failure.
+
+    `request` is a positive integer section id. The transaction stamps only
+    that section — its position is kept as a free slot, so survivors are not
+    renumbered, the section can be restored into place, and a new section can
+    claim the same position — and appends one root log entry. Sections have
+    no references of their own; nothing else is touched. Sections on the root
+    log are untouchable: the log is system-only.
+    """
+    return await _delete_request(request, "delete_section", _commit_delete_section)
+
+
+async def _delete_request(
+    request: Any, tool: str, commit_fn: Any
+) -> dict[str, Any]:
+    write_id = uuid.uuid4().hex[:12]
+    attempts = _attempts()
+    errors: list[str] = []
+
+    for attempt in range(1, attempts + 1):
+        try:
+            result = commit_fn(request)
+            log_section_id = result.pop("_log_section_id")
+            # The log entry this deletion appended is new section text with no
+            # vector yet — enqueue it the way every write enqueues its sections,
+            # after COMMIT, never inside the transaction.
+            from openmind import worker
+
+            worker.enqueue([log_section_id])
+            telemetry.log_event(
+                f"{tool}.committed",
+                write_id=write_id,
+                tool=tool,
+                attempt=attempt,
+                **result,
+            )
+            result["write_id"] = write_id
+            result["attempts"] = attempt
+            return result
+        except DeleteRejected:
+            raise
+        except Exception as exc:  # noqa: BLE001 — classified below
+            errors.append(f"attempt {attempt}: {type(exc).__name__}: {exc}")
+            transient = _is_transient(exc)
+            telemetry.log_event(
+                f"{tool}.retry" if transient and attempt < attempts else f"{tool}.failed",
+                level=logging.WARNING,
+                write_id=write_id,
+                tool=tool,
+                attempt=attempt,
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+            )
+            if not transient or attempt == attempts:
+                raise WriteFailed(attempt, errors) from exc
+            await asyncio.sleep(_backoff())
+    raise WriteFailed(attempts, errors)  # unreachable; keeps the type honest
+
+
+def _resolve_delete_wiki(conn: sqlite3.Connection, request: Any) -> tuple[int, str]:
+    if isinstance(request, str):
+        try:
+            name = validate_wiki_name(request)
+        except WriteRejected as exc:  # same refusal, this path's vocabulary
+            raise DeleteRejected(exc.field, exc.reason) from exc
+        row = conn.execute(
+            "SELECT id, name FROM wiki WHERE name = :name COLLATE NOCASE"
+            " AND deleted_at IS NULL",
+            {"name": name},
+        ).fetchone()
+        if row is None:
+            raise DeleteRejected("wiki", f"no live wiki named {request!r}")
+        return row["id"], row["name"]
+    wiki_id = _target_int(request, "wiki.id")
+    row = conn.execute(
+        "SELECT id, name FROM wiki WHERE id = :id AND deleted_at IS NULL",
+        {"id": wiki_id},
+    ).fetchone()
+    if row is None:
+        raise DeleteRejected("wiki.id", f"no live wiki with id {wiki_id}")
+    return row["id"], row["name"]
+
+
+def _commit_delete_wiki(request: Any) -> dict[str, Any]:
+    conn = db.connect()
+    conn.isolation_level = None  # explicit BEGIN IMMEDIATE, explicit COMMIT
+    try:
+        db.bootstrap(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        now = db.utcnow()
+        wiki_id, wiki_name = _resolve_delete_wiki(conn, request)
+        cursor = conn.execute(_DELETE_WIKI, {"id": wiki_id, "now": now, "by": db.AUTHORED_BY})
+        if cursor.rowcount != 1:
+            raise DeleteRejected("wiki.id", "that wiki is already deleted")
+        documents = conn.execute(
+            _DELETE_WIKI_DOCUMENTS, {"id": wiki_id, "now": now, "by": db.AUTHORED_BY}
+        ).rowcount
+        sections = conn.execute(
+            _DELETE_SECTIONS_BY_DOCUMENT, {"id": wiki_id, "now": now, "by": db.AUTHORED_BY}
+        ).rowcount
+        edges = conn.execute(_DELETE_EDGES_BY_DOCUMENT, {"id": wiki_id}).rowcount
+        log_id = _root_log(conn, now)
+        log_position, log_section_id = _append_log(
+            conn, log_id, f"Deleted wiki {wiki_name!r} with {documents} document(s).", now
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+    return {
+        "wiki_id": wiki_id,
+        "wiki": wiki_name,
+        "documents_deleted": documents,
+        "sections_deleted": sections,
+        "references_deleted": edges,
+        "log_document_id": log_id,
+        "log_position": log_position,
+        "_log_section_id": log_section_id,
+    }
+
+
+def _commit_delete_document(request: Any) -> dict[str, Any]:
+    document_id = _target_int(request, "document_id")
+    conn = db.connect()
+    conn.isolation_level = None
+    try:
+        db.bootstrap(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        now = db.utcnow()
+        row = conn.execute(
+            """
+            SELECT d.id, d.title, dt.name AS type_name
+            FROM document d JOIN document_type dt ON dt.id = d.type_id
+            WHERE d.id = :id AND d.deleted_at IS NULL
+            """,
+            {"id": document_id},
+        ).fetchone()
+        if row is None:
+            raise DeleteRejected(
+                "document_id", f"no live document with id {document_id}"
+            )
+        if row["type_name"] == "log":
+            raise DeleteRejected(
+                "document_id", "log documents are system-only; no tool can delete one"
+            )
+        if row["type_name"] == "progress":
+            raise DeleteRejected(
+                "document_id", "progress documents are insert-only; they cannot be deleted"
+            )
+        cursor = conn.execute(
+            _DELETE_DOCUMENT, {"id": document_id, "now": now, "by": db.AUTHORED_BY}
+        )
+        if cursor.rowcount != 1:
+            raise DeleteRejected("document_id", "that document is already deleted")
+        sections = conn.execute(
+            _DELETE_SECTIONS_OF_DOCUMENT,
+            {"id": document_id, "now": now, "by": db.AUTHORED_BY},
+        ).rowcount
+        edges = conn.execute(_DELETE_EDGES_OF_DOCUMENT, {"id": document_id}).rowcount
+        log_id = _root_log(conn, now)
+        log_position, log_section_id = _append_log(
+            conn, log_id, f"Deleted document {row['title']!r} with {sections} section(s).", now
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+    return {
+        "document_id": document_id,
+        "title": row["title"],
+        "sections_deleted": sections,
+        "references_deleted": edges,
+        "log_document_id": log_id,
+        "log_position": log_position,
+        "_log_section_id": log_section_id,
+    }
+
+
+def _commit_delete_section(request: Any) -> dict[str, Any]:
+    section_id = _target_int(request, "section_id")
+    conn = db.connect()
+    conn.isolation_level = None
+    try:
+        db.bootstrap(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        now = db.utcnow()
+        row = conn.execute(
+            """
+            SELECT s.id, s.position, s.heading, s.document_id, d.title,
+                   d.wiki_id, dt.name AS type_name
+            FROM document_content_section s
+            JOIN document d ON d.id = s.document_id
+            JOIN document_type dt ON dt.id = d.type_id
+            WHERE s.id = :id AND s.deleted_at IS NULL
+            """,
+            {"id": section_id},
+        ).fetchone()
+        if row is None:
+            raise DeleteRejected("section_id", f"no live section with id {section_id}")
+        if row["type_name"] == "log":
+            raise DeleteRejected(
+                "section_id", "log documents are system-only; their sections cannot be deleted"
+            )
+        cursor = conn.execute(
+            _DELETE_SECTION, {"id": section_id, "now": now, "by": db.AUTHORED_BY}
+        )
+        if cursor.rowcount != 1:
+            raise DeleteRejected("section_id", "that section is already deleted")
+        log_id = _root_log(conn, now)
+        log_position, log_section_id = _append_log(
+            conn, log_id, f"Deleted section {row['position']} of {row['title']!r}.", now
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+    return {
+        "section_id": section_id,
+        "document_id": row["document_id"],
+        "title": row["title"],
+        "position": row["position"],
+        "heading": row["heading"],
+        "wiki_id": row["wiki_id"],
+        "log_document_id": log_id,
+        "log_position": log_position,
+        "_log_section_id": log_section_id,
+    }
 
 
 # --- boundary validation ---------------------------------------------------

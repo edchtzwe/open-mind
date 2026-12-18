@@ -4,6 +4,12 @@ Status: planned, not started. Written 2026-12-18 after the deletion journey run.
 Read this before starting the restore phase — the decisions below are settled and
 do not need re-litigating.
 
+Scope split: PR #19 (`feat/deletions`) is deletion-only. This phase starts in a
+new session on a new branch cut from `develop` once #19 merges, as its own PR.
+First decision to settle there: whether `restore_wiki` revives every stamped
+row under it, including documents deleted individually before the wiki delete,
+or only the wiki's own cascade.
+
 ## What is already shipped (branch `feat/deletions`, PR #19)
 
 `delete_wiki`, `delete_document`, `delete_section`. Soft delete: stamp

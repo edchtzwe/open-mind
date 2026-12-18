@@ -105,14 +105,19 @@ def validate_wiki_name(value: Any, field: str = "name") -> str:
     return name
 
 
-def _duplicate_wiki(conn: sqlite3.Connection, name: str) -> bool:
-    return (
-        conn.execute(
-            "SELECT 1 FROM wiki WHERE name = :name COLLATE NOCASE LIMIT 1",
-            {"name": name},
-        ).fetchone()
-        is not None
-    )
+def _wiki_name_clash(conn: sqlite3.Connection, name: str) -> sqlite3.Row | None:
+    """The row holding a wiki name, live or deleted. `wiki.name` is UNIQUE held
+    by deleted rows too: a deleted wiki keeps its slot until it is restored."""
+    return conn.execute(
+        "SELECT id, deleted_at FROM wiki WHERE name = :name COLLATE NOCASE LIMIT 1",
+        {"name": name},
+    ).fetchone()
+
+
+def _wiki_clash_reason(row: sqlite3.Row, name: str) -> str:
+    if row["deleted_at"] is not None:
+        return f"a deleted wiki named {name!r} still holds that name; restore it first"
+    return f"a live wiki named {name!r} already exists"
 
 
 _SLUG_UNSAFE = re.compile(r"[^a-z0-9]+")
@@ -144,8 +149,9 @@ def _commit_wiki(name: str) -> dict[str, Any]:
         db.bootstrap(conn)
         conn.execute("BEGIN IMMEDIATE")
         now = db.utcnow()
-        if _duplicate_wiki(conn, name):
-            raise WriteRejected("name", f"a live wiki named {name!r} already exists")
+        clash = _wiki_name_clash(conn, name)
+        if clash is not None:
+            raise WriteRejected("name", _wiki_clash_reason(clash, name))
         wiki_id = _insert_wiki_row(conn, name, now)
         progress_id, progress_title, progress_sections = _insert_progress(
             conn,
@@ -237,6 +243,8 @@ async def create_wiki(request: Any, *, write_id: str | None = None) -> dict[str,
 # entry naming what went. Reads filter on `deleted_at`, so a stamped row is
 # gone from every listing, search and reference — the row itself survives so
 # nothing is unrecoverable and the position slot stays free to restore into.
+# Cross-reference edges are append-only and never deleted: liveness derives from
+# the stamped endpoints, so a restored row gets its edges back untouched.
 
 _DELETE_WIKI = """
     UPDATE wiki
@@ -257,12 +265,6 @@ _DELETE_SECTIONS_BY_DOCUMENT = """
        AND deleted_at IS NULL
 """
 
-_DELETE_EDGES_BY_DOCUMENT = """
-    DELETE FROM document_cross_references
-     WHERE source_document_id IN (SELECT id FROM document WHERE wiki_id = :id)
-        OR target_document_id IN (SELECT id FROM document WHERE wiki_id = :id)
-"""
-
 _DELETE_DOCUMENT = """
     UPDATE document
        SET deleted_at = :now, deleted_by = :by, updated_at = :now, updated_by = :by
@@ -273,11 +275,6 @@ _DELETE_SECTIONS_OF_DOCUMENT = """
     UPDATE document_content_section
        SET deleted_at = :now, deleted_by = :by, updated_at = :now, updated_by = :by
      WHERE document_id = :id AND deleted_at IS NULL
-"""
-
-_DELETE_EDGES_OF_DOCUMENT = """
-    DELETE FROM document_cross_references
-     WHERE source_document_id = :id OR target_document_id = :id
 """
 
 _DELETE_SECTION = """
@@ -436,7 +433,6 @@ def _commit_delete_wiki(request: Any) -> dict[str, Any]:
         sections = conn.execute(
             _DELETE_SECTIONS_BY_DOCUMENT, {"id": wiki_id, "now": now, "by": db.AUTHORED_BY}
         ).rowcount
-        edges = conn.execute(_DELETE_EDGES_BY_DOCUMENT, {"id": wiki_id}).rowcount
         log_id = _root_log(conn, now)
         log_position, log_section_id = _append_log(
             conn, log_id, f"Deleted wiki {wiki_name!r} with {documents} document(s).", now
@@ -454,7 +450,6 @@ def _commit_delete_wiki(request: Any) -> dict[str, Any]:
         "wiki": wiki_name,
         "documents_deleted": documents,
         "sections_deleted": sections,
-        "references_deleted": edges,
         "log_document_id": log_id,
         "log_position": log_position,
         "_log_section_id": log_section_id,
@@ -498,7 +493,6 @@ def _commit_delete_document(request: Any) -> dict[str, Any]:
             _DELETE_SECTIONS_OF_DOCUMENT,
             {"id": document_id, "now": now, "by": db.AUTHORED_BY},
         ).rowcount
-        edges = conn.execute(_DELETE_EDGES_OF_DOCUMENT, {"id": document_id}).rowcount
         log_id = _root_log(conn, now)
         log_position, log_section_id = _append_log(
             conn, log_id, f"Deleted document {row['title']!r} with {sections} section(s).", now
@@ -515,7 +509,6 @@ def _commit_delete_document(request: Any) -> dict[str, Any]:
         "document_id": document_id,
         "title": row["title"],
         "sections_deleted": sections,
-        "references_deleted": edges,
         "log_document_id": log_id,
         "log_position": log_position,
         "_log_section_id": log_section_id,
@@ -734,11 +727,12 @@ def _resolve_wiki_spec(conn: sqlite3.Connection, spec: dict[str, Any], now: str)
     resolve to a live wiki whose name matches; `create: True` inserts the
     wiki inside this transaction."""
     if spec["create"]:
-        if _duplicate_wiki(conn, spec["title"]):
-            raise WriteRejected(
-                "wiki.id",
-                f"a live wiki named {spec['title']!r} already exists; supply its wiki.id",
-            )
+        clash = _wiki_name_clash(conn, spec["title"])
+        if clash is not None:
+            reason = _wiki_clash_reason(clash, spec["title"])
+            if clash["deleted_at"] is None:
+                reason += "; supply its wiki.id"
+            raise WriteRejected("wiki.id", reason)
         return _insert_wiki_row(conn, spec["title"], now), True
     if spec["id"] is not None:
         row = _row(
@@ -765,6 +759,18 @@ def _resolve_document(conn, wiki_id: int, request: dict) -> tuple[int, bool]:
             {"wiki": wiki_id, "title": request["title"]},
         ).fetchone()
         if row is None:
+            # `UNIQUE (wiki_id, title)` is held by deleted rows too: refuse in a
+            # sentence instead of letting the INSERT raise a raw constraint error.
+            hidden = conn.execute(
+                "SELECT id FROM document WHERE wiki_id = :wiki AND title = :title",
+                {"wiki": wiki_id, "title": request["title"]},
+            ).fetchone()
+            if hidden is not None:
+                raise WriteRejected(
+                    "document.title",
+                    f"a deleted document titled {request['title']!r} still holds that title"
+                    " in this wiki; restore it first",
+                )
             cursor = conn.execute(
                 _CREATE_DOCUMENT,
                 {

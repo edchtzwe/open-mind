@@ -117,7 +117,7 @@ def test_delete_wiki_stamps_the_cascade_and_logs_it(store, path):
     assert result["wiki_id"] == _wiki_id(store)
     assert result["documents_deleted"] == 3
     assert result["sections_deleted"] == 3
-    assert result["references_deleted"] == 1
+    assert "references_deleted" not in result
     assert result["attempts"] == 1
     assert result["write_id"]
 
@@ -145,7 +145,8 @@ def test_delete_wiki_stamps_the_cascade_and_logs_it(store, path):
         )
         == 0
     )
-    assert _count(store, "SELECT COUNT(*) FROM document_cross_references") == 0
+    # edges are append-only: the seed's edge survives the delete untouched
+    assert _count(store, "SELECT COUNT(*) FROM document_cross_references") == 1
 
     # soft, not hard: every row survives the stamp (plus the root log the
     # entry itself created — 4 documents, none of them live under the wiki)
@@ -209,7 +210,7 @@ def test_delete_wiki_vanishes_from_every_read(store, path):
 # --- document --------------------------------------------------------------
 
 
-def test_delete_document_stamps_sections_and_drops_edges(store, path):
+def test_delete_document_stamps_sections_and_keeps_edges(store, path):
     alpha = _doc_id(store, "Alpha Notes")
     _insert_edge(store, "Alpha Notes", "Alpha Progress")
 
@@ -217,7 +218,7 @@ def test_delete_document_stamps_sections_and_drops_edges(store, path):
     assert result["document_id"] == alpha
     assert result["title"] == "Alpha Notes"
     assert result["sections_deleted"] == 2
-    assert result["references_deleted"] == 1  # the edge added above
+    assert "references_deleted" not in result
     assert result["attempts"] == 1
 
     doc = store.execute(
@@ -235,8 +236,8 @@ def test_delete_document_stamps_sections_and_drops_edges(store, path):
         )
         == 0
     )
-    # every edge touching this document is gone; the seed's own edge
-    # (Alpha Log → Alpha Progress) does not involve it and stays
+    # edges are append-only: the edge added above stays, and so does the
+    # seed's own edge (Alpha Log → Alpha Progress), which never involved it
     assert (
         _count(
             store,
@@ -244,9 +245,9 @@ def test_delete_document_stamps_sections_and_drops_edges(store, path):
             " WHERE source_document_id = ? OR target_document_id = ?",
             (alpha, alpha),
         )
-        == 0
+        == 1
     )
-    assert _count(store, "SELECT COUNT(*) FROM document_cross_references") == 1
+    assert _count(store, "SELECT COUNT(*) FROM document_cross_references") == 2
 
     # only this document went
     progress = store.execute(
@@ -412,3 +413,35 @@ def test_tool_adapter_maps_rejection_to_tool_error(store, path):
         asyncio.run(write_tools.delete_document(99999))
     with pytest.raises(ToolError, match="section_id:"):
         asyncio.run(write_tools.delete_section(99999))
+
+
+# --- name slots held by deleted rows ---------------------------------------
+
+
+def test_creating_a_deleted_wiki_name_says_restore_it_first(store, path):
+    asyncio.run(write.delete_wiki(WIKI))
+    with pytest.raises(write.WriteRejected) as caught:
+        asyncio.run(write.create_wiki(WIKI))
+    assert caught.value.field == "name"
+    assert "restore it first" in caught.value.reason
+
+
+def test_writing_a_deleted_document_title_says_restore_it_first(store, path):
+    alpha = _doc_id(store, "Alpha Notes")
+    asyncio.run(write.delete_document(alpha))
+    request = {
+        "wiki": WIKI,
+        "title": "Alpha Notes",
+        "mode": "replace_all",
+        "sections": [{"position": 1, "heading": "Overview", "body": "fresh kelp"}],
+        "log_entry": "Wrote a new Alpha Notes.",
+        "progress": {
+            "slug": "alpha-notes",
+            "sections": [{"position": 1, "heading": "What changed", "body": "New."}],
+        },
+        "references": [],
+    }
+    with pytest.raises(write.WriteRejected) as caught:
+        asyncio.run(write.write_document(request))
+    assert caught.value.field == "document.title"
+    assert "restore it first" in caught.value.reason

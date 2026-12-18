@@ -51,6 +51,7 @@ JOURNEYS=(
   07_keep_digging
   08_solid_stuff
   09_know_your_role
+  10_delete_it
 )
 
 declare -a RESULTS

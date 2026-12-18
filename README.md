@@ -134,8 +134,8 @@ container name or IP exactly as listed above, not a DNS alias you invent.
 
 ## Tools
 
-Twelve tools. The read surface, the write path, both searches and export are
-implemented.
+Fifteen tools. The read surface, the write path, deletions, both searches and
+export are implemented.
 
 | Tool | Purpose |
 | :--- | :--- |
@@ -144,6 +144,9 @@ implemented.
 | `read_document` | Full document: metadata, every section, references (`sections: null` unless requested) |
 | `create_wiki` | Create a wiki before writing its first document |
 | `write_document` | Document + progress + log, atomically |
+| `delete_wiki` | Soft-delete a wiki, its documents and sections; one log entry |
+| `delete_document` | Soft-delete a document and its sections; one log entry |
+| `delete_section` | Soft-delete one section, keeping its position slot; one log entry |
 | `log_recall` | Log entries oldest first, each linked to its progress document |
 | `semantic_search` | Vector match over section embeddings (default) — health-gated, see below |
 | `fts_search` | Exact-token match over heading + body |
@@ -157,6 +160,9 @@ them from the handler type hints, so they are final only when signatures are. No
 OpenAPI document is generated: `/mcp` is one JSON-RPC endpoint, and an OpenAPI file
 would describe a single POST with a union body while saying nothing about the
 tools.
+
+Planned next phase — deleted listings and restore, with its locked decisions and
+known traps: [`docs/PHASE-deleted-reads-and-restore.md`](docs/PHASE-deleted-reads-and-restore.md).
 
 ## Embedding: deferred, provider-pluggable
 

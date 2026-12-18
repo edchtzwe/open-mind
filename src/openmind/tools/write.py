@@ -53,9 +53,10 @@ async def delete_wiki(wiki: str | int) -> dict:
     """Soft-delete one wiki: it, its documents and their sections, atomically.
 
     `wiki` is a name (case-insensitive) or a positive integer id. One
-    transaction stamps the wiki and every live document under it, stamps
-    every live section of those documents, hard-deletes their cross-reference
-    edges, and appends one root log entry naming what was deleted. Progress
+    transaction stamps the wiki and every live document under it and every
+    live section of those documents, and appends one root log entry naming
+    what was deleted. Cross-reference edges are append-only and stay in place:
+    their liveness follows the stamped endpoints. Progress
     and log documents under the wiki go with it — only the root log itself is
     untouchable. The rows stay in the store, so nothing is unrecoverable;
     reads stop showing them immediately. Every failure rolls the whole
@@ -81,8 +82,9 @@ async def delete_document(document_id: int) -> dict:
     """Soft-delete one document and all of its sections, atomically.
 
     `document_id` is a positive integer id (from list_documents or a write).
-    One transaction stamps the document and every live section under it,
-    hard-deletes its cross-reference edges, and appends one root log entry.
+    One transaction stamps the document and every live section under it and
+    appends one root log entry. Cross-reference edges are append-only and stay
+    in place: their liveness follows the stamped endpoints.
     Progress documents are insert-only and the root log is system-only, so
     both are refused with the reason; a root document cannot be deleted.
     The id must be live — a hidden document is already deleted. Every

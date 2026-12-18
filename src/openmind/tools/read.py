@@ -95,7 +95,7 @@ def _listing(
 def _sections(conn: sqlite3.Connection, document_id: int) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
-        SELECT position, heading, body
+        SELECT id, position, heading, body
         FROM document_content_section
         WHERE document_id = :id AND deleted_at IS NULL
         ORDER BY position
@@ -103,7 +103,12 @@ def _sections(conn: sqlite3.Connection, document_id: int) -> list[dict[str, Any]
         {"id": document_id},
     ).fetchall()
     return [
-        {"position": row["position"], "heading": row["heading"], "body": row["body"]}
+        {
+            "id": row["id"],
+            "position": row["position"],
+            "heading": row["heading"],
+            "body": row["body"],
+        }
         for row in rows
     ]
 
@@ -715,8 +720,8 @@ def table_search(wiki_id: int, contains: str | None = None) -> dict[str, Any]:
     interpret language, unlike `fts_search` and `semantic_search`.
 
     Returns `{"rows": [...], "count": N}`; each row carries `document_id`,
-    `document_title`, `type`, `position`, `heading` and `body`, ordered by
-    document title then position. Live rows only: a soft-deleted wiki, document
+    `document_title`, `type`, `section_id`, `position`, `heading` and `body`,
+    ordered by document title then position. Live rows only: a soft-deleted wiki, document
     or section never appears.
 
     `contains` is a literal, case-insensitive substring over heading+body —
@@ -748,7 +753,8 @@ def table_search(wiki_id: int, contains: str | None = None) -> dict[str, Any]:
         rows = conn.execute(
             """
             SELECT d.id AS document_id, d.title AS document_title,
-                   dt.name AS type_name, s.position, s.heading, s.body
+                   dt.name AS type_name, s.id AS section_id, s.position,
+                   s.heading, s.body
             FROM document d
             JOIN document_type dt ON dt.id = d.type_id
             JOIN document_content_section s ON s.document_id = d.id
@@ -777,6 +783,7 @@ def table_search(wiki_id: int, contains: str | None = None) -> dict[str, Any]:
                 "document_id": row["document_id"],
                 "document_title": row["document_title"],
                 "type": row["type_name"],
+                "section_id": row["section_id"],
                 "position": row["position"],
                 "heading": row["heading"],
                 "body": row["body"],

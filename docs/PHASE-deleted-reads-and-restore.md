@@ -1,14 +1,22 @@
 # PHASE — deleted reads and restore
 
-Status: planned, not started. Written 2026-12-18 after the deletion journey run.
-Read this before starting the restore phase — the decisions below are settled and
+Status: deleted listings, restore and rename landed on
+`feat/restore-and-rename` (2026-12-19, staged). Written 2026-12-18 after the
+deletion journey run.
+Read this before touching restore — the decisions below are settled and
 do not need re-litigating.
 
-Scope split: PR #19 (`feat/deletions`) is deletion-only. This phase starts in a
-new session on a new branch cut from `develop` once #19 merges, as its own PR.
-First decision to settle there: whether `restore_wiki` revives every stamped
-row under it, including documents deleted individually before the wiki delete,
-or only the wiki's own cascade.
+Scope split: PR #19 (`feat/deletions`) was deletion-only. Restore landed in
+this session on a new branch cut from `develop`, as its own PR.
+The open question from the previous session is settled:
+
+- `restore_wiki` revives every stamped row under it. Documents deleted
+  individually before the wiki delete come back too, no matter how recently —
+  and progress records always come back with the wiki.
+- `restore_document` restores its wiki if the wiki is deleted, but not its
+  siblings: doc A returns, docs B, C, D stay deleted.
+- `restore_section` restores one section only when its document (and wiki) is
+  live; a deleted document says "restore the document first".
 
 ## What is already shipped (branch `feat/deletions`, PR #19)
 
@@ -47,6 +55,21 @@ or only the wiki's own cascade.
    A new write cannot take a deleted row's slot; restore is the only way back.
 5. **One root-log entry per delete and per restore**, naming wiki → document →
    section.
+6. **Restore routing.** `restore_wiki` clears every stamp in the wiki's
+   subtree (documents deleted earlier, progress and log documents, sections).
+   `restore_document` clears the document, its sections, and the wiki's stamp
+   when the wiki is deleted — siblings stay deleted. Restores keep embeddings
+   and reference edges untouched: neither was cleared by the soft delete.
+
+### Rename — settled 2026-12-19
+
+`rename_wiki(wiki, new_name)` and `rename_document(document_id, new_title)`:
+title only, no cross-wiki move, one `BEGIN IMMEDIATE` transaction, one root
+log entry (old → new), `updated_at`/`updated_by` stamped, no re-embedding.
+Same name is a no-op with no log entry; a case-only wiki change is a real
+rename; conflicts against live or deleted names are refused naming the fix.
+Progress and log documents and the root log cannot be renamed. Exports already
+written keep the old filename.
 
 ## Tools to add (this phase)
 
@@ -68,21 +91,23 @@ already shows that.
 Same shape: one transaction, one root-log entry.
 
 - `restore_wiki` — nulls the stamps on the wiki and every stamped document
-  (progress included) and section under it.
-- `restore_document` — document and its sections. Refuses a progress or log
-  document, and a document whose wiki is deleted.
+  (progress included) and section under them.
+- `restore_document` — document and its sections; also restores its wiki if
+  the wiki is deleted, leaving the wiki's siblings deleted. Refuses a progress
+  or log document (they restore only with their wiki).
 - `restore_section` — the one section. Refuses when its document or wiki is
-  deleted.
+  deleted ("restore the document first").
 
 ### Refusals — every one names its reason (field: reason)
 
-- restore document whose wiki is deleted → restore the wiki first
+- restore document whose progress or log document → restore the wiki instead
 - restore section whose document is deleted → restore the document first
+- restore section whose wiki is deleted → restore the wiki first
 - restore something already live → says so
-- unknown id → no deleted row with that id
+- unknown id → no row with that id
 - direct delete of a progress document → history; not deletable
 
-## Doctor checks
+## Doctor checks — not yet implemented
 
 Doctor currently reports embedding pending/stale/broken. Add consistency
 findings (a report, never auto-fix):

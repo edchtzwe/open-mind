@@ -210,13 +210,17 @@ def test_read_document_flag_inlines_reference_sections_one_level(world, path):
     doc = read_tools.read_document(world["alpha"], include_cross_reference_content=True)
 
     reference = doc["references"][0]
-    assert reference["sections"] == [
+    assert [
+        {"position": s["position"], "heading": s["heading"], "body": s["body"]}
+        for s in reference["sections"]
+    ] == [
         {
             "position": 1,
             "heading": "Done",
             "body": "scaffold and persistence layer landed",
         }
     ]
+    assert isinstance(reference["sections"][0]["id"], int)
     assert "references" not in reference  # one level only
 
     root_log = read_tools.read_document(world["log"], include_cross_reference_content=True)

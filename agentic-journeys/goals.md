@@ -23,3 +23,6 @@ usable.
 9. **Know your role.** You have just been connected to this system with no
    context. Work out what it is for, how it relates to your own memory, and
    when you should be using it.
+10. **Delete it.** Take something out for good — a single section, a whole
+    document, a wiki with everything under it — then judge whether it is really
+    gone from reads and search, and whether the log says what happened.

@@ -38,7 +38,13 @@ Never in CI: it needs a live server, a live worker and a real embedding model.
   part cannot be scripted, which is why goals 2, 4 and 5 survive alongside
   their scripted cousins.
 
-`suite.sh` runs all nine scripts against one fresh store (`serve.sh` first),
+`suite.sh` runs all twelve scripts against one fresh store (`serve.sh` first),
+including `10_delete_it.sh`, which removes a section, then documents, then the
+wiki, `11_restore.sh`, which lists the deleted rows, restores a document
+(its wiki returns, its siblings do not), then restores the wiki (the whole
+subtree returns), and `12_rename.sh`, which renames a wiki and a document,
+repeats a rename as a no-op — and checks the root log gained one line per
+delete, per restore and per real rename.
 writes `run.json` with a mechanical pass/fail per journey, and exits non-zero
 on any mechanical failure. It never runs in CI.
 

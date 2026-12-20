@@ -151,6 +151,20 @@ def _wiki_id(conn: sqlite3.Connection, name: Any) -> int:
     return row["id"]
 
 
+def _any_wiki_id(conn: sqlite3.Connection, name: Any) -> int:
+    """Resolve a wiki name including deleted rows — deleted listings filter by
+    the wiki that owns the stamped rows, which may itself be deleted."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("wiki: must be a non-empty string")
+    row = conn.execute(
+        "SELECT id FROM wiki WHERE name = :name COLLATE NOCASE LIMIT 1",
+        {"name": name.strip()},
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"wiki: no wiki named {name!r}")
+    return row["id"]
+
+
 # --- tools -----------------------------------------------------------------
 
 
@@ -229,6 +243,146 @@ def list_documents(wiki: str | None = None) -> dict[str, Any]:
         f"no live documents in wiki {wiki!r}"
         if wiki is not None
         else "the store has no live documents yet",
+    )
+
+
+@mcp.tool()
+def list_deleted_wikis() -> dict[str, Any]:
+    """List soft-deleted wikis so the caller can pick a restore target.
+
+    Returns `{"wikis": [...], "count": N}`; each row carries `id`, `name`,
+    `deleted_at`, `deleted_by`, `updated_at` and `deleted_document_count`.
+    Only stamped wikis appear — live ones are `list_wikis`. An empty result
+    carries a `note`.
+
+    Restore one with `restore_wiki(wiki)`. Restoring a wiki brings back every
+    document in it — including documents deleted earlier on their own and its
+    progress records — together with all of their sections.
+    """
+    with db.connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT w.id, w.name, w.deleted_at, w.deleted_by, w.updated_at,
+                   (SELECT COUNT(*) FROM document d
+                    WHERE d.wiki_id = w.id AND d.deleted_at IS NOT NULL)
+                   AS deleted_document_count
+            FROM wiki w
+            WHERE w.deleted_at IS NOT NULL
+            ORDER BY w.name COLLATE NOCASE
+            """
+        ).fetchall()
+    return _listing(
+        "wikis",
+        [dict(row) for row in rows],
+        "no deleted wikis — nothing is waiting to be restored",
+    )
+
+
+@mcp.tool()
+def list_deleted_documents(wiki: str | None = None) -> dict[str, Any]:
+    """List soft-deleted documents so the caller can pick a restore target.
+
+    Returns `{"documents": [...], "count": N}`; each row carries `id`, `title`,
+    `type`, `wiki`, `deleted_at` and `deleted_by` — no bodies.
+
+    With `wiki`, only that wiki's deleted documents are returned (the wiki
+    itself may be deleted) and the name match ignores case; without it, every
+    deleted document in the store. Restore one with
+    `restore_document(document_id)` — that also restores its wiki if the wiki
+    is deleted, but not the wiki's sibling documents.
+    """
+    try:
+        with db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.id, d.title, dt.name AS type_name, w.name AS wiki_name,
+                       d.deleted_at, d.deleted_by
+                FROM document d
+                JOIN document_type dt ON dt.id = d.type_id
+                LEFT JOIN wiki w ON w.id = d.wiki_id
+                WHERE d.deleted_at IS NOT NULL
+                  AND (:wiki_id IS NULL OR d.wiki_id = :wiki_id)
+                ORDER BY d.title COLLATE NOCASE
+                """,
+                {"wiki_id": _any_wiki_id(conn, wiki) if wiki is not None else None},
+            ).fetchall()
+    except ValueError as exc:  # deliberate rejection: the caller can fix it
+        raise ToolError(str(exc)) from exc
+    return _listing(
+        "documents",
+        [
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "type": row["type_name"],
+                "wiki": row["wiki_name"],
+                "deleted_at": row["deleted_at"],
+                "deleted_by": row["deleted_by"],
+            }
+            for row in rows
+        ],
+        f"no deleted documents in wiki {wiki!r}"
+        if wiki is not None
+        else "no deleted documents — nothing is waiting to be restored",
+    )
+
+
+@mcp.tool()
+def list_deleted_sections(document_id: int | None = None) -> dict[str, Any]:
+    """List soft-deleted sections so the caller can pick a restore target.
+
+    Returns `{"sections": [...], "count": N}`; each row carries `id`,
+    `document_id`, `document_title`, `wiki`, `position`, `heading`,
+    `deleted_at` and `deleted_by` — no bodies.
+
+    With `document_id`, only that document's deleted sections are returned (the
+    document itself may be deleted); without it, every deleted section in the
+    store. Restore one with `restore_section(section_id)` — a section restores
+    only when its document is live, so restore a deleted document first.
+    """
+    if document_id is not None and (
+        not isinstance(document_id, int) or isinstance(document_id, bool)
+    ):
+        raise ToolError("document_id: must be an integer")
+    with db.connection() as conn:
+        if document_id is not None:
+            exists = conn.execute(
+                "SELECT 1 FROM document WHERE id = :id", {"id": document_id}
+            ).fetchone()
+            if exists is None:
+                raise ToolError(f"document_id: no document with id {document_id}")
+        rows = conn.execute(
+            """
+            SELECT s.id, s.document_id, d.title AS document_title,
+                   w.name AS wiki_name, s.position, s.heading,
+                   s.deleted_at, s.deleted_by
+            FROM document_content_section s
+            JOIN document d ON d.id = s.document_id
+            LEFT JOIN wiki w ON w.id = d.wiki_id
+            WHERE s.deleted_at IS NOT NULL
+              AND (:document_id IS NULL OR s.document_id = :document_id)
+            ORDER BY d.title COLLATE NOCASE, s.position
+            """,
+            {"document_id": document_id},
+        ).fetchall()
+    return _listing(
+        "sections",
+        [
+            {
+                "id": row["id"],
+                "document_id": row["document_id"],
+                "document_title": row["document_title"],
+                "wiki": row["wiki_name"],
+                "position": row["position"],
+                "heading": row["heading"],
+                "deleted_at": row["deleted_at"],
+                "deleted_by": row["deleted_by"],
+            }
+            for row in rows
+        ],
+        f"no deleted sections in document {document_id}"
+        if document_id is not None
+        else "no deleted sections — nothing is waiting to be restored",
     )
 
 

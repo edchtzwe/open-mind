@@ -134,8 +134,8 @@ container name or IP exactly as listed above, not a DNS alias you invent.
 
 ## Tools
 
-Fifteen tools. The read surface, the write path, deletions, both searches and
-export are implemented.
+Twenty-three tools. The read surface, the write path, deletions and restores,
+renames, both searches and export are implemented.
 
 | Tool | Purpose |
 | :--- | :--- |
@@ -147,6 +147,14 @@ export are implemented.
 | `delete_wiki` | Soft-delete a wiki, its documents and sections; one log entry |
 | `delete_document` | Soft-delete a document and its sections; one log entry |
 | `delete_section` | Soft-delete one section, keeping its position slot; one log entry |
+| `list_deleted_wikis` | Deleted wikis with `deleted_at` / `deleted_by`, to pick a restore target |
+| `list_deleted_documents` | Deleted documents, optionally scoped to one wiki (which may itself be deleted) |
+| `list_deleted_sections` | Deleted sections, optionally scoped to one document |
+| `restore_wiki` | Restore a wiki and every document in it — progress and earlier deletes included |
+| `restore_document` | Restore a document and its sections, plus its wiki if deleted; siblings stay deleted |
+| `restore_section` | Restore one section into its kept slot; refused while its document is deleted |
+| `rename_wiki` | Rename a live wiki, title only; same name is a no-op, conflicts refused |
+| `rename_document` | Rename a live document, title only; same title is a no-op, conflicts refused |
 | `log_recall` | Log entries oldest first, each linked to its progress document |
 | `semantic_search` | Vector match over section embeddings (default) — health-gated, see below |
 | `fts_search` | Exact-token match over heading + body |
@@ -161,8 +169,16 @@ OpenAPI document is generated: `/mcp` is one JSON-RPC endpoint, and an OpenAPI f
 would describe a single POST with a union body while saying nothing about the
 tools.
 
-Planned next phase — deleted listings and restore, with its locked decisions and
-known traps: [`docs/PHASE-deleted-reads-and-restore.md`](docs/PHASE-deleted-reads-and-restore.md).
+**Restore semantics:** `restore_wiki` brings back every document in the wiki —
+including documents deleted earlier on their own and its progress records —
+with all of their sections. `restore_document` brings back the document, its
+sections and its wiki if the wiki is deleted, but none of the wiki's siblings.
+`restore_section` restores one section only while its document is live. Every
+delete and restore appends one root log entry. **Rename semantics:** `rename_wiki` and `rename_document` change the title
+only — ids, sections, embeddings and references are untouched, one root log
+entry records old → new, and renames already exported files keep the old
+filename. Sending the same name is a no-op with no log entry; a case-only wiki
+change is a real rename; conflicts against live or deleted names are refused.
 
 ## Embedding: deferred, provider-pluggable
 

@@ -179,8 +179,6 @@ only — ids, sections, embeddings and references are untouched, one root log
 entry records old → new, and renames already exported files keep the old
 filename. Sending the same name is a no-op with no log entry; a case-only wiki
 change is a real rename; conflicts against live or deleted names are refused.
-Locked decisions and known traps:
-[`docs/PHASE-deleted-reads-and-restore.md`](docs/PHASE-deleted-reads-and-restore.md).
 
 ## Embedding: deferred, provider-pluggable
 

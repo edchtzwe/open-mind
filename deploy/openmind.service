@@ -1,0 +1,23 @@
+[Unit]
+Description=open-mind knowledge server (MCP over streamable HTTP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Change both paths if the checkout lives elsewhere.
+WorkingDirectory=/opt/open-mind
+# Host and port come from [server] in config.toml — no CLI flags, so the
+# config file stays the single source of truth.
+ExecStart=/opt/open-mind/.venv/bin/python -m openmind.server
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=3
+# uvicorn shuts down cleanly on SIGINT.
+KillSignal=SIGINT
+TimeoutStopSec=20
+NoNewPrivileges=true
+SyslogIdentifier=open-mind
+
+[Install]
+WantedBy=multi-user.target
